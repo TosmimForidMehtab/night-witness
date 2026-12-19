@@ -67,12 +67,13 @@ npm run smoke     # live Scout -> Examiner handoff over src/gate.js
 npm run tirion:smoke      # live headless Tirion worker in a scratch dir
 npm run scan              # Stryker on src/gate.js + parsed/ranked survivor summary
 npm run coverage          # c8 coverage -> coverage/lcov.info (for SonarQube)
+npm run once -- --id demo-01   # live single case, use a fresh ID each time
 ```
 
 ## Setup
 
 Requirements: Node `^22.18.0 || >=24.11.0` (see `engines` in `package.json`;
-CI uses Node 26, matching local development on Node 26.15.1), npm, Git,
+CI uses Node 26, matching local development on Node 26.15.1), npm, Git, tar,
 plus: the intersection of the installed dependencies' engine ranges —
 Omega ≥22.18, Stryker ≥22, c8 ^22.12/≥23, and Stryker's transitive Babel
 ^22.18/≥24.11. Older Node 24.x releases below 24.11 run everything above
@@ -85,6 +86,9 @@ reports that as a WARN, not a pass.
   `package.json`) and builds providers from `OMEGA_MODEL`.
 - **Tirion** — install the CLI and sign in (`tirion auth login`). Its
   credentials stay with Tirion; Night Witness never handles them.
+  If a Windows terminal cannot find the CLI, set
+  `$env:TIRION_BIN = "$env:LOCALAPPDATA\Programs\tirion\tirion.exe"`
+  for that session if it matches your installation path.
 - **SonarQube Cloud** — configure CI to import LCOV and check the gate.
   `doctor` checks local settings. `once` checks the live analysis.
 
@@ -115,7 +119,9 @@ saved atomically under `.state/<run-id>/` before the next step runs.
   with a recorded FAIL, when the key is absent; `doctor --live` adds the
   full Scout → Examiner handoff (two or more model calls) and a headless
   Tirion probe (billed by Tirion's provider). `smoke` and `tirion:smoke`
-  are likewise live. Doctor is therefore neither free nor offline.
+  are likewise live. `once` contacts GitHub and SonarQube Cloud, sends
+  the gate source, baseline tests and evidence to Scout and Examiner,
+  and may run up to two Tirion authoring attempts.
 - Nothing in `runs/` or any report is written by hand: logs come from real
   runs or they do not exist.
 

@@ -13,13 +13,19 @@ const WITNESS = 'import assert from "node:assert/strict";import { test } from "n
 const FAKE_STRYKER = `
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 const cfg = JSON.parse(readFileSync("fixture.json", "utf8"));
-const source = cfg.source ?? readFileSync("src/gate.js", "utf8"); const col = source.indexOf("+") + 1;
+const source = cfg.source ?? readFileSync("src/gate.js", "utf8");
+const col = source.indexOf("+") + 1;
 const mutant = { id: "0", mutatorName: "BinaryOperator", replacement: "-", status: cfg.status ?? "Killed", location: { start: { line: 1, column: col }, end: { line: 1, column: col + 1 } } };
 const report = { files: { "src/gate.js": { source, mutants: [mutant] } } };
-mkdirSync("reports/mutation", { recursive: true }); writeFileSync("reports/mutation/mutation.json", JSON.stringify(report));
+mkdirSync("reports/mutation", { recursive: true });
+writeFileSync("reports/mutation/mutation.json", JSON.stringify(report));
 `;
 
-function tmp(t) { const dir = mkdtempSync(join(tmpdir(), "nw-proof-")); t.after(() => rmSync(dir, { recursive: true, force: true })); return dir; }
+function tmp(t) {
+  const dir = mkdtempSync(join(tmpdir(), "nw-proof-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
 
 test("applyMutation applies a one-line survivor and rejects drift", () => {
   assert.match(applyMutation(SRC, SURVIVOR), /return a - b;/);
@@ -43,8 +49,10 @@ test("cleanSuite rejects an empty suite, then counts a real pass", (t) => {
   const dir = tmp(t);
   writeFileSync(join(dir, "package.json"), '{"type":"module"}');
   assert.throws(() => cleanSuite(dir), /No passing tests/);
-  mkdirSync(join(dir, "src"), { recursive: true }); mkdirSync(join(dir, "test"));
-  writeFileSync(join(dir, "src/gate.js"), SRC); writeFileSync(join(dir, "test/sample.test.js"), WITNESS);
+  mkdirSync(join(dir, "src"), { recursive: true });
+  mkdirSync(join(dir, "test"));
+  writeFileSync(join(dir, "src/gate.js"), SRC);
+  writeFileSync(join(dir, "test/sample.test.js"), WITNESS);
   assert.equal(cleanSuite(dir), 1);
 });
 
@@ -58,9 +66,12 @@ test("replayWitness passes on original and fails only by assertion on the mutant
 
 function snapshotDir(t, cfg) {
   const dir = tmp(t);
-  mkdirSync(join(dir, "src"), { recursive: true }); mkdirSync(join(dir, "node_modules/@stryker-mutator/core/bin"), { recursive: true });
-  writeFileSync(join(dir, "package.json"), '{"type":"module"}'); writeFileSync(join(dir, "src/gate.js"), SRC);
-  writeFileSync(join(dir, "fixture.json"), JSON.stringify(cfg)); writeFileSync(join(dir, "node_modules/@stryker-mutator/core/bin/stryker.js"), FAKE_STRYKER);
+  mkdirSync(join(dir, "src"), { recursive: true });
+  mkdirSync(join(dir, "node_modules/@stryker-mutator/core/bin"), { recursive: true });
+  writeFileSync(join(dir, "package.json"), '{"type":"module"}');
+  writeFileSync(join(dir, "src/gate.js"), SRC);
+  writeFileSync(join(dir, "fixture.json"), JSON.stringify(cfg));
+  writeFileSync(join(dir, "node_modules/@stryker-mutator/core/bin/stryker.js"), FAKE_STRYKER);
   return dir;
 }
 
@@ -84,7 +95,8 @@ test("scanSnapshot rejects source mismatch, holds, and Pending mutants", (t) => 
 });
 
 test("prepareSnapshot refuses an unknown sha and creates nothing", (t) => {
-  const root = tmp(t), dest = join(root, "snap");
+  const root = tmp(t);
+  const dest = join(root, "snap");
   assert.throws(() => prepareSnapshot(root, dest, "0".repeat(40)), /Snapshot failed|Process interrupted/);
   assert.equal(existsSync(dest), false);
 });

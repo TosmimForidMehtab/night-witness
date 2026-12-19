@@ -196,7 +196,10 @@ export async function authorWitness({
     fail("worker failed");
   }
   if (workerFailed(result)) fail("worker failed");
+  return readOutput(dir, testDir, filename);
+}
 
+function readOutput(dir, testDir, filename) {
   try {
     const entries = readdirSync(dir).filter(name => !emptyCliDir(dir, name));
     if (entries.length !== 1 || entries[0] !== "test") fail("unexpected worker output");
