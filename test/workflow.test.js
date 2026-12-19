@@ -124,6 +124,11 @@ test("stepById/stepText tolerate finished-step shapes", () => {
   assert.match(stepText(stepById(result, "examiner")), /VERDICT: HOLD/);
   assert.equal(stepById(result, "missing"), null);
   assert.equal(stepText(null), "");
+  // A resumed node appears twice (restored failure + new invocation):
+  // the latest invocation wins for extraction/parsing.
+  result.steps.push({ nodeId: "examiner", status: "succeeded", content: "VERDICT: ACCEPT\nREASON: resumed" });
+  assert.equal(stepById(result, "examiner").content, "VERDICT: ACCEPT\nREASON: resumed");
+  assert.equal(parseVerdict(examinerTextOf(result)), "ACCEPT");
 });
 
 // Offline fixture run through Omega's built-in echo provider (no network,

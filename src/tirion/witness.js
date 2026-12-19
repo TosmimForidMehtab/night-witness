@@ -16,8 +16,13 @@ const IMPORTS = [
 // The CLI creates these empty directories on startup. Never copy them out.
 const CLI_DIRS = new Set([".agents", ".tirion"]);
 
-function fail(message) {
-  throw new Error(`authorWitness: ${message}`);
+function fail(message, classification = "uncertain") {
+  const error = new Error(`authorWitness: ${message}`);
+  // Explicit outcome classification for durable receipt handling:
+  // "validation" / "confirmed-worker-failure" are confirmed failures that
+  // may proceed to a revision attempt; everything else is "uncertain".
+  error.classification = classification;
+  throw error;
 }
 
 function isPlainObject(value) {
@@ -45,7 +50,9 @@ function validInput(value) {
 function validExpected(value) {
   return (
     isPlainObject(value) &&
-    Object.keys(value).sort().join(",") === "allowed,reason" &&
+    Object.keys(value).length === 2 &&
+    Object.hasOwn(value, "allowed") &&
+    Object.hasOwn(value, "reason") &&
     typeof value.allowed === "boolean" &&
     REASONS.has(value.reason)
   );
@@ -53,15 +60,15 @@ function validExpected(value) {
 
 function literal(token, valid) {
   const data = JSON.parse(token);
-  if (!valid(data)) fail(TEMPLATE_ERROR);
+  if (!valid(data)) fail(TEMPLATE_ERROR, "validation");
   // Match the canonical literal while allowing whitespace between JSON tokens.
   let index = 0;
   for (const char of JSON.stringify(data)) {
     while (token[index] !== char && /\s/.test(token[index])) index++;
-    if (!token.startsWith(char, index)) fail(TEMPLATE_ERROR);
+    if (!token.startsWith(char, index)) fail(TEMPLATE_ERROR, "validation");
     index += char.length;
   }
-  if (token.slice(index).trim()) fail(TEMPLATE_ERROR);
+  if (token.slice(index).trim()) fail(TEMPLATE_ERROR, "validation");
 }
 
 function validTitle(value) {
@@ -71,26 +78,42 @@ function validTitle(value) {
 
 function validateGeneratedTest(text) {
   const lines = text.replace(/\n$/, "").split("\n");
-  if (lines.length >= MAX_LINES) fail("generated test is too large");
+  if (lines.length >= MAX_LINES) fail("generated test is too large", "validation");
   const [, , , blank, header, body, end] = lines;
   if (lines.length !== 7 || blank !== "" || end !== "});" ||
-      IMPORTS.some((line, i) => lines[i] !== line)) fail(TEMPLATE_ERROR);
+      IMPORTS.some((line, i) => lines[i] !== line)) fail(TEMPLATE_ERROR, "validation");
   const prefix = "  assert.deepEqual(evaluateGate(";
   const suffix = ", () => {";
   if (!header.startsWith("test(") || !header.endsWith(suffix) ||
-      !body.startsWith(prefix) || !body.endsWith(");")) fail(TEMPLATE_ERROR);
+      !body.startsWith(prefix) || !body.endsWith(");")) fail(TEMPLATE_ERROR, "validation");
   try {
     literal(header.slice(5, -suffix.length), validTitle);
     const pair = body.slice(prefix.length, -2);
     // EXPECTED contains only a boolean and an allowlisted reason.
     const separator = pair.lastIndexOf("), ");
-    if (separator < 0) fail(TEMPLATE_ERROR);
+    if (separator < 0) fail(TEMPLATE_ERROR, "validation");
     literal(pair.slice(0, separator), validInput);
     literal(pair.slice(separator + 3), validExpected);
   } catch {
-    fail(TEMPLATE_ERROR);
+    fail(TEMPLATE_ERROR, "validation");
   }
   return text;
+}
+
+function classifyWorkerResult(result) {
+  if (!result || typeof result !== "object") return "uncertain";
+  if (result.timedOut || result.cancelled || result.status === "timed_out" || result.status === "cancelled") {
+    return "uncertain";
+  }
+  // An explicit failed status is a confirmed worker failure only when the
+  // completion signals agree: no error payload, no completed outcome, and
+  // no successful exit code. Contradictory signals (failed status with a
+  // completed outcome or exit code 0) are uncertain.
+  if (result.status === "failed" && !result.error &&
+      result.tirionOutcome !== "completed" && result.exitCode !== 0) {
+    return "confirmed-worker-failure";
+  }
+  return "uncertain";
 }
 
 function workerFailed(result) {
@@ -195,28 +218,31 @@ export async function authorWitness({
   } catch {
     fail("worker failed");
   }
-  if (workerFailed(result)) fail("worker failed");
+  if (workerFailed(result)) fail("worker failed", classifyWorkerResult(result));
   return readOutput(dir, testDir, filename);
 }
 
 function readOutput(dir, testDir, filename) {
   try {
     const entries = readdirSync(dir).filter(name => !emptyCliDir(dir, name));
-    if (entries.length !== 1 || entries[0] !== "test") fail("unexpected worker output");
+    if (entries.length !== 1 || entries[0] !== "test") fail("unexpected worker output", "validation");
     const testStat = lstatSync(testDir);
-    if (!testStat.isDirectory() || testStat.isSymbolicLink()) fail("unexpected worker output");
+    if (!testStat.isDirectory() || testStat.isSymbolicLink()) fail("unexpected worker output", "validation");
 
     const name = basename(filename);
     const testEntries = readdirSync(testDir);
-    if (testEntries.length !== 1 || testEntries[0] !== name) fail("unexpected worker output");
+    if (testEntries.length !== 1 || testEntries[0] !== name) fail("unexpected worker output", "validation");
 
     const target = join(testDir, name);
     const stat = lstatSync(target);
-    if (!stat.isFile() || stat.isSymbolicLink()) fail("unexpected worker output");
-    if (stat.size > MAX_BYTES) fail("generated test is too large");
+    if (!stat.isFile() || stat.isSymbolicLink()) fail("unexpected worker output", "validation");
+    if (stat.size > MAX_BYTES) fail("generated test is too large", "validation");
     return validateGeneratedTest(readFileSync(target, "utf8").replaceAll("\r\n", "\n"));
   } catch (error) {
     if (error instanceof Error && error.message.startsWith("authorWitness:")) throw error;
-    fail("unexpected worker output");
+    // Unexpected filesystem exceptions (EIO/ENOENT/EACCES from readdir,
+    // lstat or read) are uncertain outcomes, not validation failures:
+    // only the explicit output-shape checks above are confirmed-invalid.
+    fail("unexpected worker output", "uncertain");
   }
 }

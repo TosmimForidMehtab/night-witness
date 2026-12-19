@@ -132,10 +132,14 @@ export function examinerTextOf(result) {
   return "";
 }
 
-/** Find a finished step result by node id, tolerating field naming variants. */
+/**
+ * Find a finished step result by node id. On a resumed run a re-run node
+ * appears twice (the restored failed record and the new invocation);
+ * the latest invocation wins.
+ */
 export function stepById(result, nodeId) {
   const steps = Array.isArray(result?.steps) ? result.steps : [];
-  return steps.find((s) => s?.nodeId === nodeId || s?.id === nodeId) ?? null;
+  return steps.findLast((s) => s?.nodeId === nodeId || s?.id === nodeId) ?? null;
 }
 
 /** Best-effort text of a step's content (string, or JSON for object content). */

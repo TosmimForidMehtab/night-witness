@@ -20,11 +20,27 @@ function checked(cwd, command, args, label, options) {
   return result.stdout;
 }
 
+export function gitExecutable() {
+  if (process.platform === "win32") {
+    const programFiles = process.env.ProgramFiles || "C:\\Program Files";
+    return join(programFiles, "Git", "cmd", "git.exe");
+  }
+  return "/usr/bin/git";
+}
+
+export function tarExecutable() {
+  if (process.platform === "win32") {
+    const systemRoot = process.env.SystemRoot || "C:\\Windows";
+    return join(systemRoot, "System32", "tar.exe");
+  }
+  return "/usr/bin/tar";
+}
+
 export function prepareSnapshot(root, dir, sha) {
-  const archive = checked(root, "git", ["archive", "--format=tar", sha, "src", "test", "examples",
+  const archive = checked(root, gitExecutable(), ["archive", "--format=tar", sha, "src", "test", "examples",
     "package.json", "package-lock.json", "stryker.conf.json", ".gitignore"], "Snapshot");
   mkdirSync(dir);
-  checked(dir, "tar", ["-xf", "-"], "Extract snapshot", { input: archive });
+  checked(dir, tarExecutable(), ["-xf", "-"], "Extract snapshot", { input: archive });
   const args = ["ci", "--ignore-scripts", "--prefer-offline", "--no-fund", "--no-audit"];
   if (process.env.npm_execpath) {
     checked(dir, process.execPath, [process.env.npm_execpath, ...args], "npm ci");

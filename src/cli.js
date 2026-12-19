@@ -8,14 +8,15 @@ import { examinerTextOf, parseVerdictDetailed, runSmokeWorkflow, stepText } from
 import { runTirionTask } from "./tirion/worker.js";
 import { parseMutationReport } from "./mutation/parse.js";
 import { rankSurvivors, selectSurvivor } from "./mutation/rank.js";
-import { runOnce } from "./once.js";
+import { resumeOnce, runOnce } from "./once.js";
 
 export const USAGE = `Night Witness commands:
   node src/cli.js once --id RUN_ID     prove one surviving gate mutation against main (live)
   node src/cli.js doctor [--live]     verify environment (static checks + provider ping; --live adds the real handoff + Tirion child)
   node src/cli.js smoke                live Scout -> Examiner handoff over src/gate.js
   node src/cli.js tirion-smoke         live headless Tirion worker in a scratch dir
-  node src/cli.js scan                 run Stryker on src/gate.js, then print parsed counts + ranked survivors`;
+  node src/cli.js scan                 run Stryker on src/gate.js, then print parsed counts + ranked survivors
+  node src/cli.js resume --id <runId>  resume an interrupted once run from its checkpoint + receipts`;
 
 export function truncate(text, max = 800) {
   const value = String(text ?? "");
@@ -152,6 +153,13 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
   if (command === "tirion-smoke") return cmdTirionSmoke(deps);
   if (command === "scan") return cmdScan(deps);
   if (command === "once" && rest.length === 2 && rest[0] === "--id") return runOnce(rest[1]);
+  if (command === "resume") {
+    const inlineId = rest.find((a) => a.startsWith("--id="))?.slice("--id=".length);
+    const idIndex = rest.indexOf("--id");
+    const id = inlineId ?? (idIndex >= 0 ? rest[idIndex + 1] : undefined);
+    if (!id) { log(USAGE); return 2; }
+    return (deps.resumeOnce ?? resumeOnce)(id, deps.cwd ?? deps.rootDir ?? process.cwd(), deps.onceOverrides ?? {});
+  }
   log(USAGE);
   return 2;
 }

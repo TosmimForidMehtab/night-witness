@@ -100,3 +100,61 @@ test("once refuses local changes or a failed evidence check before authoring", a
   writeFileSync(join(root, "changes.txt"), "dirty");
   await assert.rejects(runOnce("another", root, services), /local changes/);
 });
+
+test("once persists a completion receipt before verification and logs authoring events without test content", async t => {
+  const { root, dir, services, events } = fixture(t);
+  let calls = 0;
+  services.worker = async ({ scratchDir }) => {
+    calls += 1;
+    writeFileSync(join(scratchDir, filename), witness);
+    return { status: "succeeded", tirionOutcome: "completed", exitCode: 0 };
+  };
+  assert.equal(await runOnce("fixture", root, services), 0);
+  assert.equal(calls, 1);
+  const steps = events();
+  assert.ok(steps.some(step => step.action === "authoring-started" && step.attempt === 1));
+  assert.ok(steps.some(step => step.action === "authoring-completed" && step.attempt === 1));
+  const receipt = JSON.parse(readFileSync(join(dir, "witness-attempt-1.json"), "utf8"));
+  assert.equal(receipt.status, "completed");
+  assert.equal(receipt.sha, steps[0].sha);
+  assert.equal(receipt.filename, filename);
+  assert.equal(readFileSync(join(dir, "witness-attempt-1.test.js"), "utf8"), witness);
+  assert.ok(!readFileSync(join(dir, "events.jsonl"), "utf8").includes("assert.deepEqual"),
+    "events must not carry private test contents");
+});
+
+function assertUncertainSingleInvocation({ dir, steps, calls }) {
+  assert.equal(calls, 1, "exactly one worker invocation");
+  assert.equal(steps.at(-1).status, "HOLD");
+  const receipt = JSON.parse(readFileSync(join(dir, "witness-attempt-1.json"), "utf8"));
+  assert.equal(receipt.status, "intent", "original intent receipt remains for reconciliation");
+  assert.equal(existsSync(join(dir, "witness-attempt-2.json")), false, "no second attempt receipt");
+  assert.equal(existsSync(join(dir, "witness.patch")), false, "no witness patch exported");
+}
+
+test("once HOLDs with one invocation when reading the generated witness hits a filesystem error", async t => {
+  const { root, dir, services, events } = fixture(t);
+  let calls = 0;
+  services.worker = async ({ scratchDir }) => {
+    calls += 1;
+    writeFileSync(join(scratchDir, filename), witness);
+    // Simulate an EIO-style failure reading the output: the scratch tree
+    // vanishes after the worker succeeds but before readOutput inspects it
+    // (microtask queued before the awaited worker continuation runs).
+    queueMicrotask(() => rmSync(scratchDir, { recursive: true, force: true }));
+    return { status: "succeeded", tirionOutcome: "completed", exitCode: 0 };
+  };
+  assert.equal(await runOnce("fixture", root, services), 1);
+  assertUncertainSingleInvocation({ dir, steps: events(), calls });
+});
+
+test("once HOLDs with one invocation on contradictory worker completion signals", async t => {
+  const { root, dir, services, events } = fixture(t);
+  let calls = 0;
+  services.worker = async () => {
+    calls += 1;
+    return { status: "failed", tirionOutcome: "completed", exitCode: 0 };
+  };
+  assert.equal(await runOnce("fixture", root, services), 1);
+  assertUncertainSingleInvocation({ dir, steps: events(), calls });
+});

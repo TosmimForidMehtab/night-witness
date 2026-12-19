@@ -237,3 +237,22 @@ test("authorWitness validates arguments before calling the worker", async () => 
   );
   assert.equal(calls, 0);
 });
+
+test("authorWitness classifies outcomes explicitly for receipt handling", async () => {
+  const classificationOf = async (worker) => {
+    try {
+      await authorWitness(argsFor(freshDir(), worker));
+      return "no-throw";
+    } catch (error) {
+      return error.classification;
+    }
+  };
+  // Confirmed failures: may proceed to a revision attempt.
+  assert.equal(await classificationOf(async () => ({ status: "failed" })), "confirmed-worker-failure");
+  assert.equal(await classificationOf(writingWorker("// invalid")), "validation");
+  // Uncertain outcomes: must HOLD without another invocation.
+  assert.equal(await classificationOf(async () => ({ status: "timed_out", timedOut: true })), "uncertain");
+  assert.equal(await classificationOf(async () => ({ status: "succeeded", cancelled: true })), "uncertain");
+  assert.equal(await classificationOf(async () => { throw new Error("spawn exploded"); }), "uncertain");
+  assert.equal(await classificationOf(async () => null), "uncertain");
+});

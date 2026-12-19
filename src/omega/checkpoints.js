@@ -46,13 +46,24 @@ export function loadSavedCheckpoint(stateDir, runId) {
  * An AgentWorkflowRunner onEvent handler that persists every
  * workflow.checkpointed event before the next step starts (recipe 39).
  * The runner awaits this handler, so a synchronous write is write-through.
+ *
+ * Alongside the Omega checkpoint it binds the Night Witness logical run:
+ * `nightWitnessRunId` is this run's id, `workflowRunId` is the Omega run
+ * id that produced this checkpoint (fresh on every resume), and
+ * `originalWorkflowRunId` is the first Omega run id for the logical run,
+ * preserved across resumes without overriding native SDK behavior.
  */
-export function createCheckpointSaver(stateDir, runId) {
+export function createCheckpointSaver(stateDir, runId, { originalWorkflowRunId } = {}) {
   assertSafeRunId(runId);
+  let original = originalWorkflowRunId ?? null;
   return (event) => {
     if (event?.kind !== "workflow.checkpointed") return;
+    const currentWorkflowRunId = event.workflowRunId;
+    original ??= currentWorkflowRunId;
     saveCheckpoint(stateDir, runId, {
-      workflowRunId: event.workflowRunId,
+      workflowRunId: currentWorkflowRunId,
+      originalWorkflowRunId: original,
+      nightWitnessRunId: runId,
       checkpoint: event.checkpoint,
     });
   };

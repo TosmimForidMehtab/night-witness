@@ -14,6 +14,7 @@
     "test": "node --test",
     "scan": "node src/cli.js scan",
     "once": "node src/cli.js once",
+    "resume": "node src/cli.js resume",
     "coverage": "c8 --all --reporter=lcov --reporter=text node --test"
   },
   "dependencies": {

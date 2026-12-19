@@ -40,8 +40,8 @@ Inspect `.state/trial-01/` for the timestamped `events.jsonl`, selected
 `evidence.json`, agent `handoff.json`, `before.json`, `after-*.json`,
 `assertion.tap` and `witness.patch` as each stage completes. Use
 `git apply --check .state/trial-01/witness.patch` to check applicability
-before review. Keep private run data out of Git. Recovery and overnight
-scheduling are upcoming milestones.
+before review. Keep private run data out of Git. Recovery is documented
+under Commands; overnight scheduling is an upcoming milestone.
 
 ## The two agents
 
@@ -68,7 +68,50 @@ npm run tirion:smoke      # live headless Tirion worker in a scratch dir
 npm run scan              # Stryker on src/gate.js + parsed/ranked survivor summary
 npm run coverage          # c8 coverage -> coverage/lcov.info (for SonarQube)
 npm run once -- --id demo-01   # live single case, use a fresh ID each time
+npm run resume -- --id demo-01 # resume an interrupted once run (see Recovery)
 ```
+
+### Recovery
+
+If a `once` run is interrupted (crash/kill), resume it with the same run id:
+
+```powershell
+npm run resume -- --id trial-01
+```
+
+Resume reloads the persisted recovery state (source SHA, runner revision,
+baseline count, selected mutation, evidence), verifies the source and
+runner revisions are unchanged, reconstructs the snapshot from the pinned
+commit, reuses valid baseline evidence and completed Tirion authoring
+receipts, and continues the Omega workflow from its saved checkpoint —
+completed Scout/Examiner/authoring work is not repeated. Resuming a
+completed run returns its original decision with no new model calls,
+worker runs, scans, or duplicate artifacts. Recovery events are appended
+to the run's `events.jsonl` (`resume-started`, `checkpoint-restored`,
+`baseline-reused`/`evidence-reused`/`authoring-reused`, `resume-completed`);
+history is never overwritten. Missing, corrupt, or incompatible recovery
+state, a changed source/runner revision, or an uncertain interrupted
+authoring attempt results in a recorded HOLD instead of repeated work.
+
+While a run is active, an exclusive lock row in `.state/run-locks.db`
+(SQLite via Node's built-in `node:sqlite`; owner pid, token, hostname,
+timestamp) is held for its run id. Every acquire, stale reclaim, and
+release runs inside a single `BEGIN IMMEDIATE` transaction with a
+compare-and-swap on the owner token, so at most one process owns a run
+at any moment — a live lock is never temporarily renamed away or
+exposed, and a non-owner release cannot disturb it. Concurrent
+`once`/`resume` commands for the same run id are rejected before any
+model, worker, or scan call; different run ids are unaffected. Locks
+are released when the runner exits, including on failure. If a process
+is killed, its stale row is reclaimed only when the owner pid is
+verifiably dead on this host (the reclaim is the same token-guarded
+transaction, so competing resumes cannot both win); corrupt,
+foreign-host, future-dated, or still-alive locks are never removed
+automatically — inspect the lock row (or a legacy
+`.state/<runId>.lock.json` file, which is rejected rather than ignored)
+and clean up manually only once you are sure no runner for that id is
+active. There is no locking between different machines sharing
+`.state/`.
 
 ## Setup
 
@@ -79,6 +122,10 @@ Omega ≥22.18, Stryker ≥22, c8 ^22.12/≥23, and Stryker's transitive Babel
 ^22.18/≥24.11. Older Node 24.x releases below 24.11 run everything above
 with `EBADENGINE` warnings from that transitive Babel range; `doctor`
 reports that as a WARN, not a pass.
+
+The live snapshot uses the standard Git for Windows installation under
+`%ProgramFiles%\Git\cmd` and Windows' `System32\tar.exe`. On Linux and macOS,
+it expects `/usr/bin/git` and `/usr/bin/tar`.
 
 - **Omega** — `npm install --global @future-agi/omega@1.5.0`, then
   `omega setup` to connect a model provider. Night Witness itself installs
@@ -130,8 +177,8 @@ saved atomically under `.state/<run-id>/` before the next step runs.
 ```
 src/gate.js            pure decision function under watch (stale-SHA guard)
 src/config.js          env loading (no secret logging)
-src/cli.js             doctor | smoke | tirion-smoke | scan | once
-src/once.js            single-case orchestration and local patch export
+src/cli.js             doctor | smoke | tirion-smoke | scan | once | resume
+src/once.js            single-case orchestration, checkpoint resume, and local patch export
 src/sonar.js           GitHub revision and SonarQube evidence
 src/omega/case.js      live Scout → Examiner → generation tool
 src/tirion/witness.js  isolated test author and output validation
@@ -143,6 +190,7 @@ src/omega/scout.js     Scout agent spec
 src/omega/examiner.js  Examiner agent spec
 src/omega/workflow.js  input -> read_case -> Scout -> Examiner -> output
 src/omega/checkpoints.js  atomic checkpoint saver/loader (recipe 39)
+src/omega/receipts.js  durable Tirion authoring receipts under .state/<runId>/ (intent/completed/failed, hash-verified reuse)
 src/tirion/worker.js   headless Tirion via CommandSubagentRunner (recipe 52)
 src/mutation/parse.js  Stryker JSON parser (survivors separated from holds)
 src/mutation/rank.js   deterministic survivor ranking by mutator severity
