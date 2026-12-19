@@ -1,0 +1,165 @@
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { loadEnvFileIfExists, requireModel } from "./config.js";
+import { maskKnownSecrets, runDoctor } from "./doctor.js";
+import { examinerTextOf, parseVerdictDetailed, runSmokeWorkflow, stepText } from "./omega/workflow.js";
+import { runTirionTask } from "./tirion/worker.js";
+import { parseMutationReport } from "./mutation/parse.js";
+import { rankSurvivors, selectSurvivor } from "./mutation/rank.js";
+
+export const USAGE = `Night Witness commands:
+  node src/cli.js doctor [--live]     verify environment (static checks + provider ping; --live adds the real handoff + Tirion child)
+  node src/cli.js smoke                live Scout -> Examiner handoff over src/gate.js
+  node src/cli.js tirion-smoke         live headless Tirion worker in a scratch dir
+  node src/cli.js scan                 run Stryker on src/gate.js, then print parsed counts + ranked survivors`;
+
+export function truncate(text, max = 800) {
+  const value = String(text ?? "");
+  return value.length > max ? `${value.slice(0, max)}…` : value;
+}
+
+export async function cmdSmoke(deps = {}) {
+  const log = deps.log ?? console.log;
+  const env = deps.env ?? process.env;
+  const mask = (t) => (deps.maskKnownSecrets ?? maskKnownSecrets)(t, env);
+  const model = (deps.requireModel ?? requireModel)(env);
+  const runImpl = deps.runSmokeWorkflow ?? runSmokeWorkflow;
+  const { result, runId, provider, stateDir } = await runImpl({ model, env, rootDir: deps.rootDir });
+  const detailed = (deps.parseVerdictDetailed ?? parseVerdictDetailed)(
+    (deps.examinerTextOf ?? examinerTextOf)(result),
+  );
+
+  log(`model: ${model} (provider key env: ${provider.keyEnv} ${provider.hasKey ? "set" : "NOT set"})`);
+  log(`run: ${runId} workflow: ${result.workflowId} status: ${result.status} supersteps: ${result.supersteps}`);
+  for (const step of result.steps ?? []) {
+    const id = step.nodeId ?? step.id ?? "?";
+    log(`\n--- step ${id}: ${step.status ?? "?"} ---`);
+    log(mask(truncate(stepText(step))));
+  }
+  log(`\nverdict: ${detailed.verdict}${detailed.wellFormed ? "" : ` (malformed — defaulted to HOLD: ${detailed.problems.join("; ")})`}`);
+  log(`checkpoint: ${join(stateDir, runId, "checkpoint.json")}`);
+  return result.status === "succeeded" && detailed.wellFormed ? 0 : 1;
+}
+
+export async function cmdTirionSmoke(deps = {}) {
+  const log = deps.log ?? console.log;
+  const env = deps.env ?? process.env;
+  const cwd = deps.cwd ?? process.cwd();
+  const now = deps.now ?? Date.now;
+  const existsImpl = deps.existsSync ?? existsSync;
+  const readImpl = deps.readFileSync ?? readFileSync;
+  const mask = (t) => (deps.maskKnownSecrets ?? maskKnownSecrets)(t, env);
+  const scratchDir = join(cwd, ".state", "scratch", `tirion-smoke-${now()}`);
+  const task = [
+    "Create a file named hello.txt in the current directory containing exactly this one line:",
+    "night witness",
+    "Do not change anything else. Do not run any commands.",
+  ].join("\n");
+  const result = await (deps.runTirionTask ?? runTirionTask)({ task, scratchDir, timeoutMs: 180000 });
+  log(`scratch: ${scratchDir}`);
+  log(`status: ${result.status} exitCode: ${result.exitCode} durationMs: ${result.durationMs} timedOut: ${result.timedOut}`);
+  log(`tirion outcome: ${result.tirionOutcome ?? "(unparsed)"} session: ${result.sessionId ?? "-"}`);
+  if (result.finalText) log(`final_text: ${mask(truncate(result.finalText, 300))}`);
+  if (result.stderr) log(`stderr: ${mask(truncate(result.stderr, 400))}`);
+  if (result.error) log(`tirion error: ${mask(truncate(result.error, 300))}`);
+
+  const helloPath = join(scratchDir, "hello.txt");
+  let content = null;
+  if (existsImpl(helloPath)) {
+    content = readImpl(helloPath, "utf8");
+  }
+  log(`hello.txt: ${content === null ? "MISSING" : JSON.stringify(content)}`);
+  const fileOk = content !== null && content.trim() === "night witness";
+  log(`file check: ${fileOk ? "PASS" : "FAIL"}`);
+  return result.status === "succeeded" && fileOk ? 0 : 1;
+}
+
+export async function cmdScan(deps = {}) {
+  const log = deps.log ?? console.log;
+  const errorLog = deps.errorLog ?? console.error;
+  const env = deps.env ?? process.env;
+  const rootDir = deps.rootDir ?? process.cwd();
+  const existsImpl = deps.existsSync ?? existsSync;
+  const readImpl = deps.readFileSync ?? readFileSync;
+  const rmImpl = deps.rmSync ?? rmSync;
+  const spawnImpl = deps.spawnSync ?? spawnSync;
+  const bin = deps.strykerBin ?? join(rootDir, "node_modules", "@stryker-mutator", "core", "bin", "stryker.js");
+  if (!existsImpl(bin)) {
+    errorLog("error: Stryker is not installed (missing node_modules/@stryker-mutator/core). Run: npm ci");
+    return 1;
+  }
+
+  // Stale-report prevention: delete any previous report BEFORE running, so
+  // a failed scan can never present an earlier report as current evidence.
+  const reportPath = deps.reportPath ?? join(rootDir, "reports", "mutation", "mutation.json");
+  rmImpl(reportPath, { force: true });
+
+  const run = spawnImpl(process.execPath, [bin, "run"], { cwd: rootDir, stdio: "inherit" });
+  const strykerExit = typeof run.status === "number" ? run.status : 1;
+
+  if (!existsImpl(reportPath)) {
+    errorLog(`error: Stryker finished (exit ${strykerExit}) without writing ${reportPath}; refusing to use any stale report`);
+    return 1;
+  }
+  let parsed;
+  try {
+    parsed = (deps.parseMutationReport ?? parseMutationReport)(JSON.parse(readImpl(reportPath, "utf8")));
+  } catch (error) {
+    errorLog(`error: mutation report at ${reportPath} is invalid: ${error.message}`);
+    return 1;
+  }
+  const mask = (t) => (deps.maskKnownSecrets ?? maskKnownSecrets)(t, env);
+  const pct = !Number.isFinite(parsed.mutationScore) ? "n/a (no valid mutants)" : `${(parsed.mutationScore * 100).toFixed(2)}%`;
+  log(`\nmutation report: ${reportPath}`);
+  log(`total: ${parsed.counts.total} killed: ${parsed.counts.Killed ?? 0} survived: ${parsed.survivors.length} noCoverage: ${parsed.noCoverage.length} holds(timeout/runtime/compile): ${parsed.holds.length}`);
+  log(`mutation score: ${pct} (mutation-testing-metrics: detected / valid; NoCoverage undetected, Runtime/Compile invalid, Ignored/Pending excluded)`);
+  const ranked = (deps.rankSurvivors ?? rankSurvivors)(parsed.survivors);
+  const top = (deps.selectSurvivor ?? selectSurvivor)(ranked);
+  if (!top) {
+    log("survivors: none");
+  } else {
+    log("ranked survivors (top 10):");
+    for (const s of ranked.slice(0, 10)) {
+      log(`- ${s.file}:${s.line}:${s.column} ${s.mutator} (weight ${s.weight}) ${mask(JSON.stringify(s.original))} -> ${mask(JSON.stringify(s.replacement))}`);
+    }
+    log(`top survivor: ${top.file}:${top.line} ${top.mutator} [${top.fingerprint}]`);
+  }
+  return strykerExit;
+}
+
+export async function main(argv = process.argv.slice(2), deps = {}) {
+  (deps.loadEnvFileIfExists ?? loadEnvFileIfExists)();
+  const [command = "doctor", ...rest] = argv;
+  const flags = new Set(rest.filter((a) => a.startsWith("--")));
+  const log = deps.log ?? console.log;
+
+  if (command === "doctor") {
+    const { exitCode } = await (deps.runDoctor ?? runDoctor)({
+      live: flags.has("--live"),
+      env: deps.env,
+      rootDir: deps.rootDir,
+      log,
+      nodeVersion: deps.nodeVersion,
+      deps: deps.doctorDeps,
+    });
+    return exitCode;
+  }
+  if (command === "smoke") return cmdSmoke(deps);
+  if (command === "tirion-smoke") return cmdTirionSmoke(deps);
+  if (command === "scan") return cmdScan(deps);
+  log(USAGE);
+  return 2;
+}
+
+const invokedDirectly =
+  process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+if (invokedDirectly) {
+  main()
+    .then((code) => process.exit(code))
+    .catch((error) => {
+      console.error(`error: ${maskKnownSecrets(String(error?.stack ?? error), process.env).split("\n").slice(0, 6).join("\n")}`);
+      process.exit(1);
+    });
+}

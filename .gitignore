@@ -1,0 +1,14 @@
+node_modules/
+.env
+.env.*
+!.env.example
+.omega/
+.state/
+.stryker-tmp/
+coverage/
+reports/mutation/
+*.log
+.DS_Store
+.scannerwork/
+runs/**/checkpoint.json
+runs/**/raw/**
