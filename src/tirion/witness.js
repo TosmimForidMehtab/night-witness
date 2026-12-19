@@ -7,8 +7,14 @@ const MAX_LINES = 80;
 const FILENAME_RE = /^test\/witness-[A-Za-z0-9][A-Za-z0-9._-]*\.test\.js$/;
 const INPUT_KEYS = new Set(["status", "expectedSha", "actualSha"]);
 const REASONS = new Set(["ok", "missing-sha", "stale-sha", "gate-not-ok"]);
-const TEMPLATE_RE =
-  /^import assert from "node:assert\/strict";\nimport \{ test \} from "node:test";\nimport \{ evaluateGate \} from "\.\.\/src\/gate\.js";\n\ntest\(("(?:[^"\\\r\n]|\\.)*"), \(\) => \{\n(  assert\.deepEqual\(evaluateGate\(.*\);\n)\}\);\n?$/;
+const TEMPLATE_ERROR = "generated test does not match required template";
+const IMPORTS = [
+  'import assert from "node:assert/strict";',
+  'import { test } from "node:test";',
+  'import { evaluateGate } from "../src/gate.js";',
+];
+// The CLI creates these empty directories on startup. Never copy them out.
+const CLI_DIRS = new Set([".agents", ".tirion"]);
 
 function fail(message) {
   throw new Error(`authorWitness: ${message}`);
@@ -45,89 +51,58 @@ function validExpected(value) {
   );
 }
 
-function stripJsonWhitespace(text) {
-  let out = "";
-  let inString = false;
-  let escaped = false;
-  for (const ch of text) {
-    if (inString) {
-      out += ch;
-      if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === '"') inString = false;
-    } else if (ch === '"') {
-      inString = true;
-      out += ch;
-    } else if (!/\s/.test(ch)) {
-      out += ch;
-    }
+function literal(token, valid) {
+  const data = JSON.parse(token);
+  if (!valid(data)) fail(TEMPLATE_ERROR);
+  // Match the canonical literal while allowing whitespace between JSON tokens.
+  let index = 0;
+  for (const char of JSON.stringify(data)) {
+    while (token[index] !== char && /\s/.test(token[index])) index++;
+    if (!token.startsWith(char, index)) fail(TEMPLATE_ERROR);
+    index += char.length;
   }
-  return out;
+  if (token.slice(index).trim()) fail(TEMPLATE_ERROR);
+}
+
+function validTitle(value) {
+  return typeof value === "string" && value.trim() && value.length <= 120 &&
+    [...value].every(char => char.codePointAt(0) >= 32 && char !== "\x7f");
 }
 
 function validateGeneratedTest(text) {
-  if (typeof text !== "string") fail("generated test does not match required template");
-  if (Buffer.byteLength(text, "utf8") > MAX_BYTES) fail("generated test is too large");
-  const lines = text.split("\n").length - (text.endsWith("\n") ? 1 : 0);
-  if (lines >= MAX_LINES) fail("generated test is too large");
-
-  const match = TEMPLATE_RE.exec(text);
-  if (!match) fail("generated test does not match required template");
-  const [, titleToken, bodyWithNewline] = match;
-  const body = bodyWithNewline.slice(0, -1);
+  const lines = text.replace(/\n$/, "").split("\n");
+  if (lines.length >= MAX_LINES) fail("generated test is too large");
+  const [, , , blank, header, body, end] = lines;
+  if (lines.length !== 7 || blank !== "" || end !== "});" ||
+      IMPORTS.some((line, i) => lines[i] !== line)) fail(TEMPLATE_ERROR);
   const prefix = "  assert.deepEqual(evaluateGate(";
-  if (!body.startsWith(prefix) || !body.endsWith(");")) {
-    fail("generated test does not match required template");
-  }
-  const inner = body.slice(prefix.length, -2); // INPUT), EXPECTED
-
-  let title;
+  const suffix = ", () => {";
+  if (!header.startsWith("test(") || !header.endsWith(suffix) ||
+      !body.startsWith(prefix) || !body.endsWith(");")) fail(TEMPLATE_ERROR);
   try {
-    title = JSON.parse(titleToken);
+    literal(header.slice(5, -suffix.length), validTitle);
+    const pair = body.slice(prefix.length, -2);
+    // EXPECTED contains only a boolean and an allowlisted reason.
+    const separator = pair.lastIndexOf("), ");
+    if (separator < 0) fail(TEMPLATE_ERROR);
+    literal(pair.slice(0, separator), validInput);
+    literal(pair.slice(separator + 3), validExpected);
   } catch {
-    fail("generated test does not match required template");
+    fail(TEMPLATE_ERROR);
   }
-  if (
-    typeof title !== "string" ||
-    title.trim() === "" ||
-    title.length > 120 ||
-    /[\u0000-\u001f\u007f]/.test(title) ||
-    JSON.stringify(title) !== titleToken
-  ) {
-    fail("generated test does not match required template");
-  }
-
-  const splits = [];
-  for (let i = inner.indexOf("), "); i !== -1; i = inner.indexOf("), ", i + 1)) {
-    const left = inner.slice(0, i);
-    const right = inner.slice(i + 3);
-    try {
-      const input = JSON.parse(left);
-      const expected = JSON.parse(right);
-      if (
-        validInput(input) &&
-        validExpected(expected) &&
-        stripJsonWhitespace(left) === JSON.stringify(input) &&
-        stripJsonWhitespace(right) === JSON.stringify(expected)
-      ) {
-        splits.push({ input, expected });
-      }
-    } catch {
-      // Not a valid JSON split; keep looking for the real separator.
-    }
-  }
-  if (splits.length !== 1) fail("generated test does not match required template");
   return text;
 }
 
 function workerFailed(result) {
-  if (result === false) return true;
-  if (!result || typeof result !== "object") return false;
-  if (result.timedOut || result.cancelled || result.error) return true;
-  if (typeof result.status === "string" && result.status !== "succeeded") return true;
-  if (typeof result.tirionOutcome === "string" && result.tirionOutcome !== "completed") return true;
-  if (typeof result.exitCode === "number" && result.exitCode !== 0) return true;
-  return false;
+  return result?.status !== "succeeded" || result.timedOut || result.cancelled || result.error ||
+    (result.tirionOutcome !== undefined && result.tirionOutcome !== "completed") ||
+    (result.exitCode !== undefined && result.exitCode !== 0);
+}
+
+function emptyCliDir(dir, name) {
+  if (!CLI_DIRS.has(name)) return false;
+  const path = join(dir, name);
+  return lstatSync(path).isDirectory() && readdirSync(path).length === 0;
 }
 
 function asData(value) {
@@ -174,9 +149,7 @@ function buildTask({ evidence, claim, verdictText, filename, feedback }) {
     "",
     "The file must contain exactly this template, with the placeholders replaced. No fences, comments, or other lines:",
     "```js",
-    'import assert from "node:assert/strict";',
-    'import { test } from "node:test";',
-    'import { evaluateGate } from "../src/gate.js";',
+    ...IMPORTS,
     "",
     'test("<DESCRIPTIVE_TITLE>", () => {',
     "  assert.deepEqual(evaluateGate(<INPUT_JSON_LITERAL>), <EXPECTED_JSON_LITERAL>);",
@@ -225,7 +198,7 @@ export async function authorWitness({
   if (workerFailed(result)) fail("worker failed");
 
   try {
-    const entries = readdirSync(dir);
+    const entries = readdirSync(dir).filter(name => !emptyCliDir(dir, name));
     if (entries.length !== 1 || entries[0] !== "test") fail("unexpected worker output");
     const testStat = lstatSync(testDir);
     if (!testStat.isDirectory() || testStat.isSymbolicLink()) fail("unexpected worker output");
@@ -238,7 +211,7 @@ export async function authorWitness({
     const stat = lstatSync(target);
     if (!stat.isFile() || stat.isSymbolicLink()) fail("unexpected worker output");
     if (stat.size > MAX_BYTES) fail("generated test is too large");
-    return validateGeneratedTest(readFileSync(target, "utf8"));
+    return validateGeneratedTest(readFileSync(target, "utf8").replaceAll("\r\n", "\n"));
   } catch (error) {
     if (error instanceof Error && error.message.startsWith("authorWitness:")) throw error;
     fail("unexpected worker output");

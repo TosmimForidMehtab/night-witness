@@ -2,41 +2,51 @@
 
 **Your tests passed. Would they catch a broken release decision?**
 
-Night Witness spends the night looking for changes your tests miss — starting
-with its own decision logic. Stryker mutates a small piece of logic in a
-disposable copy; a change that slips through the existing tests is a
-*surviving mutant*. Two live [Future AGI Omega](https://github.com/future-agi/omega)
-agents review the evidence: **Scout** picks the surviving change in one
-allowlisted pure function and states the behavior it would break, **Examiner**
-independently checks that claim, and a headless **Tirion** worker may then be
-asked to write one regression test. The same mutation is re-run before and
-after: only a test that fails on the altered copy and passes on the original
-counts as proof. A human reviews and merges — Night Witness never publishes
-or merges on its own. A well-evidenced "held for review" is a valid result.
+Night Witness looks for changes your tests miss, starting with its own release
+decision. Stryker alters the logic in a disposable copy. A change that slips
+through the tests is a *surviving mutant*. Two live [Future AGI Omega](https://github.com/future-agi/omega)
+agents review the evidence. **Scout** describes the behavior the highest-ranked
+survivor would break. **Examiner** checks that claim before a headless
+**Tirion** worker can write a regression test. The runner then checks the
+test on both versions and repeats the mutation scan. A human reviews the
+local patch and decides whether to publish it.
 
 Built for **WeMakeDevs Night Shift 2026**, aiming at genuine combined use of
 Tirion (primary builder + overnight worker), Omega (agent runtime, handoffs,
-checkpoints, resume), and SonarQube Cloud (evidence ranking + quality gate).
+checkpoints), and SonarQube Cloud (coverage evidence and quality gate).
 
-> Status: **Milestone B.** Milestone A is verified live (`doctor --live`
-> 11 pass / 1 warn / 0 fail, Scout → Examiner `VERDICT: ACCEPT`, headless
-> Tirion worker). Milestone B adds strict verdict parsing (malformed
-> Examiner output defaults to HOLD), a genuine Stryker scan of
-> `src/gate.js` (**40 mutants: 38 killed, 2 survived, 95.00% mutation
-> score** — survivors parsed and ranked by `src/mutation/`), LCOV
-> coverage via c8 `--all` (**98.16% lines over all of `src/`; `src/gate.js`
-> 100%**) for SonarQube, and locally prepared SonarQube/CI
-> configuration (not pushed; Sonar project/token setup pending).
-> Sonar-backed selection, crash/resume rehearsal, and the overnight
-> shift are later milestones and are not claimed here until they have
-> actually run.
+## Run one live case
+
+After setup, use a clean checkout with a local `main` branch matching the
+public GitHub repository and its latest SonarQube Cloud analysis. Run
+`npm run once -- --id trial-01` from the repository root. Use a fresh ID
+each time. This calls the configured models and may incur charges.
+
+The runner checks the gate for the exact analysis, reads coverage and
+complexity for the allowlisted file `src/gate.js`, and exports the pinned
+`main` commit into a temporary directory using Git and tar. It installs the
+locked dependencies and runs the suite and Stryker there. A green gate and
+100% line coverage can still leave observable behavior untested.
+
+For an accepted case, Tirion can write one new witness test in a separate
+directory. The runner validates the imports, test shape and JSON inputs.
+It runs that test alone on the original and the exact mutant, requires an
+assertion failure on the mutant, runs the augmented clean suite twice,
+and checks the same mutation fingerprint in a fresh Stryker report.
+It allows one retry with feedback. A **PROVED** result produces a local
+patch for human review. **HOLD** means the case needs attention.
+
+Inspect `.state/trial-01/` for the timestamped `events.jsonl`, selected
+`evidence.json`, agent `handoff.json`, `before.json`, `after-*.json`,
+`assertion.tap` and `witness.patch` as each stage completes. Use
+`git apply --check .state/trial-01/witness.patch` to check applicability
+before review. Keep private run data out of Git. Recovery and overnight
+scheduling are upcoming milestones.
 
 ## The two agents
 
-- **Scout** (Omega agent) — reads typed tool output (today: the case file and
-  the subject function via a deterministic `read_case` tool step; later:
-  SonarQube measures + Stryker reports) and returns one claim: file, behavior
-  to protect, and a concrete suggested input.
+- **Scout** reviews the top-ranked Stryker survivor, SonarQube measures,
+  source and baseline tests to propose a distinguishing input and expected result.
 - **Examiner** (Omega agent) — receives Scout's claim plus the same source,
   checks it against the actual code, and returns `ACCEPT` with a reason or
   `HOLD` with the reason. Deterministic checks (below) can veto either agent.
@@ -75,8 +85,8 @@ reports that as a WARN, not a pass.
   `package.json`) and builds providers from `OMEGA_MODEL`.
 - **Tirion** — install the CLI and sign in (`tirion auth login`). Its
   credentials stay with Tirion; Night Witness never handles them.
-- **SonarQube Cloud** — later milestones. `doctor` reports Sonar as
-  "not configured" until the variables below exist; it never fabricates a pass.
+- **SonarQube Cloud** — configure CI to import LCOV and check the gate.
+  `doctor` checks local settings. `once` checks the live analysis.
 
 ```powershell
 Copy-Item .env.example .env   # then edit locally; .env is gitignored
@@ -86,21 +96,18 @@ Copy-Item .env.example .env   # then edit locally; .env is gitignored
 | --- | --- |
 | `OMEGA_MODEL` | Live model as `<vendor>:<model-id>` (model-id may contain slashes), e.g. `nvidia:nvidia/nemotron-3-ultra-550b-a55b` |
 | `NVIDIA_API_KEY` | **Required for library runs** (change the variable name with your vendor: `<VENDOR>_API_KEY`). `createProviderFromModel` always reads the vendor key from the environment (`apiKey` option, else `<VENDOR>_API_KEY`); credentials stored by `omega setup`/`omega auth login` in `~/.omega` are used by the Omega CLI, **not** by the SDK, so the same key must also be in your local `.env`. Doctor names the missing variable; it never prints values. |
-| `SONAR_HOST_URL`, `SONAR_PROJECT_KEY`, `SONAR_ORG`, `SONAR_TOKEN` | SonarQube Cloud read access (later milestones) |
-| `GITHUB_REPOSITORY` | `owner/repo` slug (later milestones) |
+| `SONAR_HOST_URL`, `SONAR_PROJECT_KEY`, `SONAR_ORG`, `SONAR_TOKEN` | SonarQube Cloud host, public project key, organization and read token |
+| `GITHUB_REPOSITORY` | Public GitHub `owner/repo` slug |
 
 Local-only state (`.env`, `.omega/`, `.state/`) is gitignored. Checkpoints are
-saved atomically under `.state/<run-id>/` before the next step runs, so a
-killed process can resume without replaying completed steps (Milestone D
-proves this live; fixtures in `test/` are labelled as such and are never used
-for the live demonstration).
+saved atomically under `.state/<run-id>/` before the next step runs.
 
 ## Development notes / honesty rules
 
 - Tirion is the primary builder for this codebase: the implementation was
   written and iteratively refined in Tirion sessions, and Tirion is the
-  supervised worker agent. **Codex assisted with research, planning, and
-  code review.** Omega model calls (Scout/Examiner at runtime) are produced
+  supervised worker agent. **Codex assisted with research, planning, review,
+  and Milestone C integration and verification.** Omega model calls (Scout/Examiner at runtime) are produced
   by the configured provider, not by Codex or Tirion.
 - No secrets in git, ever. `npm test` must pass offline. Live calls:
   `npm run doctor` makes **one real provider ping** (a tiny metered model
@@ -117,7 +124,12 @@ for the live demonstration).
 ```
 src/gate.js            pure decision function under watch (stale-SHA guard)
 src/config.js          env loading (no secret logging)
-src/cli.js             doctor | smoke | tirion-smoke commands
+src/cli.js             doctor | smoke | tirion-smoke | scan | once
+src/once.js            single-case orchestration and local patch export
+src/sonar.js           GitHub revision and SonarQube evidence
+src/omega/case.js      live Scout → Examiner → generation tool
+src/tirion/witness.js  isolated test author and output validation
+src/mutation/proof.js  snapshot, clean suite, mutation replay and verification
 src/doctor.js          environment checks
 src/omega/provider.js  createProviderFromModel -> ProviderRegistry
 src/omega/tools.js     deterministic read_case tool (path-confined)

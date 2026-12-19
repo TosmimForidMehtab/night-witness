@@ -19,7 +19,7 @@ function newFilePatch(filename, text) {
   ].join("\n");
 }
 
-async function prove({ scratch, snapshot, dir, evidence, baselinePasses, record }, handoff) {
+async function prove({ scratch, snapshot, dir, evidence, baselinePasses, record, services }, handoff) {
   const { line, column } = evidence.survivor;
   const filename = `test/witness-${line}-${column}.test.js`;
   const candidate = join(snapshot, filename);
@@ -31,7 +31,7 @@ async function prove({ scratch, snapshot, dir, evidence, baselinePasses, record 
     mkdirSync(workspace);
     record("tirion", { attempt, filename });
     try {
-      const test = await authorWitness({ dir: workspace, filename, evidence, ...handoff, feedback });
+      const test = await authorWitness({ dir: workspace, filename, evidence, ...handoff, feedback, worker: services.worker });
       const replay = replayWitness(join(scratch, "replay-" + attempt), evidence, filename, test);
       writeFileSync(join(dir, "assertion.tap"), replay);
       record("replay", { original: "pass", altered: "ERR_ASSERTION" });
@@ -39,7 +39,7 @@ async function prove({ scratch, snapshot, dir, evidence, baselinePasses, record 
       const passes = [cleanSuite(snapshot), cleanSuite(snapshot)];
       if (passes.some(count => count !== baselinePasses + 1)) throw new Error("Expected exactly one additional passing test.");
       record("clean", { passes });
-      const after = scanSnapshot(snapshot, join(dir, "after-" + attempt + ".json"));
+      const after = services.scanSnapshot(snapshot, join(dir, "after-" + attempt + ".json"));
       confirmKill(after, evidence.survivor);
       record("after", { counts: after.counts, fingerprint: evidence.survivor.fingerprint, status: "Killed" });
       writeFileSync(join(dir, "witness.patch"), newFilePatch(filename, test));
@@ -53,13 +53,13 @@ async function prove({ scratch, snapshot, dir, evidence, baselinePasses, record 
   return { status: "HOLD", reason: feedback };
 }
 
-async function trial(context, model) {
-  const { root, sha, snapshot, dir, record, runId, stateDir } = context;
-  const sonar = await readSonar(sha);
+async function trial(context) {
+  const { root, sha, snapshot, dir, record, runId, stateDir, services } = context;
+  const sonar = await services.readSonar(sha);
   record("sonar", { gate: sonar.gate, coverage: sonar.coverage, analysisId: sonar.analysisId });
-  prepareSnapshot(root, snapshot, sha);
+  services.prepareSnapshot(root, snapshot, sha);
   const baselinePasses = cleanSuite(snapshot);
-  const before = scanSnapshot(snapshot, join(dir, "before.json"));
+  const before = services.scanSnapshot(snapshot, join(dir, "before.json"));
   record("baseline", { passes: baselinePasses, counts: before.counts });
   const survivor = selectSurvivor(rankSurvivors(before.survivors.filter(item => item.file === "src/gate.js")));
   if (!survivor) return { status: "HOLD", reason: "No surviving mutation in src/gate.js." };
@@ -71,7 +71,7 @@ async function trial(context, model) {
   };
   writeFileSync(join(dir, "evidence.json"), JSON.stringify(evidence, null, 2));
   const run = await runCase({
-    model, evidence, stateDir, runId,
+    model: services.model, providerRegistry: services.providerRegistry, evidence, stateDir, runId,
     generate: handoff => prove({ ...context, evidence, baselinePasses }, handoff),
     onEvent(event) {
       if (event.kind === "workflow.checkpointed") {
@@ -84,9 +84,10 @@ async function trial(context, model) {
   return run.decision;
 }
 
-export async function runOnce(runId, root = process.cwd()) {
+export async function runOnce(runId, root = process.cwd(), overrides = {}) {
   assertSafeRunId(runId);
-  const model = requireModel();
+  const services = { readSonar, prepareSnapshot, scanSnapshot, ...overrides };
+  services.model ??= requireModel();
   const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
   const sha = git("rev-parse", "--verify", "refs/heads/main^{commit}");
   if (git("status", "--porcelain")) throw new Error("Commit or set aside local changes before running.");
@@ -103,7 +104,7 @@ export async function runOnce(runId, root = process.cwd()) {
   }
   try {
     record("start", { sha, runner: git("rev-parse", "HEAD"), pid: process.pid });
-    const decision = await trial({ root, sha, snapshot, dir, record, scratch, runId, stateDir }, model);
+    const decision = await trial({ root, sha, snapshot, dir, record, scratch, runId, stateDir, services });
     record("decision", decision);
     return decision.status === "PROVED" ? 0 : 1;
   } catch (error) {

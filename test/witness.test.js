@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { afterEach, test } from "node:test";
 import { authorWitness } from "../src/tirion/witness.js";
 
 // Offline only: every case uses a fake worker, never a live Tirion call.
@@ -37,9 +37,16 @@ const EVIDENCE = {
   tests: "// baseline gate tests fixture",
 };
 
+const dirs = [];
 function freshDir() {
-  return mkdtempSync(join(tmpdir(), "nw-witness-"));
+  const dir = mkdtempSync(join(tmpdir(), "nw-witness-"));
+  dirs.push(dir);
+  return dir;
 }
+
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
 
 function writingWorker(text, captured = {}) {
   return async ({ task, scratchDir, timeoutMs }) => {
@@ -111,6 +118,7 @@ test("authorWitness accepts another descriptive title and JSON pair", async () =
 });
 
 test("authorWitness fails safely when the worker fails or throws", async () => {
+  await assert.rejects(() => authorWitness(argsFor(freshDir(), async () => undefined)), /worker failed/);
   const failed = async () => ({ status: "failed", stderr: "secret worker output" });
   await assert.rejects(() => authorWitness(argsFor(freshDir(), failed)), (error) => {
     assert.equal(error.message, "authorWitness: worker failed");
@@ -129,6 +137,16 @@ test("authorWitness fails safely when the worker fails or throws", async () => {
     assert.ok(!error.message.includes("secret"));
     return true;
   });
+});
+
+test("Tirion may initialize empty workspace directories but cannot hide extra files", async () => {
+  const dir = freshDir();
+  mkdirSync(join(dir, ".agents"));
+  mkdirSync(join(dir, ".tirion"));
+  const worker = writingWorker(validText().replaceAll("\n", "\r\n"));
+  assert.equal(await authorWitness(argsFor(dir, worker)), validText());
+  writeFileSync(join(dir, ".agents", "extra.txt"), "unexpected");
+  await assert.rejects(() => authorWitness(argsFor(dir, worker)), /unexpected worker output/);
 });
 
 test("authorWitness rejects any output other than the one requested file", async () => {
