@@ -13,6 +13,7 @@
     "tirion:smoke": "node src/cli.js tirion-smoke",
     "test": "node --test",
     "scan": "node src/cli.js scan",
+    "once": "node src/cli.js once",
     "coverage": "c8 --all --reporter=lcov --reporter=text node --test"
   },
   "dependencies": {

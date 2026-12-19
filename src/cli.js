@@ -8,8 +8,10 @@ import { examinerTextOf, parseVerdictDetailed, runSmokeWorkflow, stepText } from
 import { runTirionTask } from "./tirion/worker.js";
 import { parseMutationReport } from "./mutation/parse.js";
 import { rankSurvivors, selectSurvivor } from "./mutation/rank.js";
+import { runOnce } from "./once.js";
 
 export const USAGE = `Night Witness commands:
+  node src/cli.js once --id RUN_ID     prove one surviving gate mutation against main (live)
   node src/cli.js doctor [--live]     verify environment (static checks + provider ping; --live adds the real handoff + Tirion child)
   node src/cli.js smoke                live Scout -> Examiner handoff over src/gate.js
   node src/cli.js tirion-smoke         live headless Tirion worker in a scratch dir
@@ -149,6 +151,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
   if (command === "smoke") return cmdSmoke(deps);
   if (command === "tirion-smoke") return cmdTirionSmoke(deps);
   if (command === "scan") return cmdScan(deps);
+  if (command === "once" && rest.length === 2 && rest[0] === "--id") return runOnce(rest[1]);
   log(USAGE);
   return 2;
 }
