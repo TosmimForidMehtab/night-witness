@@ -76,7 +76,7 @@ function validTitle(value) {
     [...value].every(char => char.codePointAt(0) >= 32 && char !== "\x7f");
 }
 
-function validateGeneratedTest(text) {
+export function validateGeneratedTest(text) {
   const lines = text.replace(/\n$/, "").split("\n");
   if (lines.length >= MAX_LINES) fail("generated test is too large", "validation");
   const [, , , blank, header, body, end] = lines;

@@ -69,6 +69,8 @@ npm run scan              # Stryker on src/gate.js + parsed/ranked survivor summ
 npm run coverage          # c8 coverage -> coverage/lcov.info (for SonarQube)
 npm run once -- --id demo-01   # live single case, use a fresh ID each time
 npm run resume -- --id demo-01 # resume an interrupted once run (see Recovery)
+npm run report -- --id demo-01 # offline morning report -> .state/demo-01/morning.md
+npm run export -- --id demo-01 # public-safe evidence export -> runs/demo-01/
 ```
 
 ### Recovery
@@ -112,6 +114,89 @@ automatically — inspect the lock row (or a legacy
 and clean up manually only once you are sure no runner for that id is
 active. There is no locking between different machines sharing
 `.state/`.
+
+### Morning report
+
+Generate the private morning handoff for a run, entirely offline from its
+persisted evidence:
+
+```powershell
+npm run report -- --id trial-01
+```
+
+This writes `.state/trial-01/morning.md` (and prints the decision and
+mutation-score movement) without invoking models, Tirion, SonarQube,
+GitHub, Stryker, or tests, and without modifying the evidence it reads.
+`PROVED` is reported only when the persisted evidence is fully
+consistent (well-formed ACCEPT handoff, the selected mutation Survived
+before and Killed after, matching completed receipt, patch + TAP
+artifacts, augmented suite at baseline + 1); a recorded HOLD stays HOLD,
+legacy runs without durable receipts are capped at `INCOMPLETE` (their
+recorded decision is shown separately from the report's verified
+status), and anything missing or contradictory is `INCOMPLETE` with the specific
+gaps listed — metrics are shown as `Unavailable` rather than invented.
+The report is decision-first: a GitHub alert states the verified outcome,
+followed by a compact before/after impact table, a plain-English
+explanation of what the tests missed, an evidence-backed agent-contribution
+table, a verification checklist (`✅ Passed` / `❌ Failed` /
+`⚠️ Requires attention` / `— Unavailable`), recovery facts, your next
+action, and an evidence index. The public export mirrors this layout and
+links only to intentionally exported artifacts. To preview, open the
+generated Markdown file in GitHub or a VS Code Markdown preview; synthetic
+previews during development use temporary directories only.
+Elapsed time is wall-clock between the first and last recorded events;
+it does not by itself prove uninterrupted unattended execution.
+Repeated generation from unchanged evidence is byte-identical. The
+report stays private in `.state/` for now; a public-safe evidence
+export is implemented below as the public-safe evidence export.
+
+### Public evidence export
+
+Publish a sanitized, GitHub-ready copy of a run's evidence:
+
+```powershell
+npm run export -- --id trial-01
+```
+
+This writes `runs/trial-01/events.jsonl`, `runs/trial-01/summary.json`,
+and `runs/trial-01/morning.md` (the last is a fresh public rendering, not
+a copy of the private report). Generation is fully offline — no models,
+workers, scans, or APIs — runs under the per-run lock, and publishes the three files as one bundle via staging-directory
+swap: the previous bundle is renamed aside to a unique backup, the
+complete new bundle is renamed into place, then the backup is deleted.
+A failed export rolls the backup back (or restores it on the next
+invocation), so a previous valid export survives byte-for-byte; a
+failed first export leaves no bundle. If deleting the backup fails
+after a successful swap, publication still succeeds with cleanup
+pending and the next invocation retries it. Replacement is refused
+when the existing bundle contains anything beyond the three managed
+files — move such files aside manually first. The swap is two renames,
+not one atomic visibility switch: a crash between them can leave the
+destination briefly absent until the next invocation restores the
+backup. Repeated exports of unchanged evidence are byte-identical.
+
+Privacy guarantees: events are rebuilt through a typed per-action
+allowlist (timestamps, run/source/runner ids, gate/coverage, test and
+mutation counts, structured reason codes in place of raw errors), the
+summary carries only validated metrics, and a final forbidden-pattern
+scan fails closed. Credentials, environment values, absolute paths,
+raw prompts/responses, checkpoints, provider metadata, source/test
+contents, and patches are never exported; malformed or unknown event
+lines are excluded and counted in `summary.json`. The morning report
+preserves the private verdict (PROVED only with fully consistent
+evidence, HOLD, or INCOMPLETE) and never upgrades it; elapsed
+wall-clock time alone does not prove unattended execution.
+
+Human review process: inspect `git status --short runs/<runId>/` and
+view each new file's contents (for example
+`git diff --no-index /dev/null runs/<runId>/summary.json` — plain
+`git diff` shows nothing for untracked files), confirm no private
+paths or secrets slipped through, and only then stage
+`runs/<runId>/`. `.state/` stays gitignored; `runs/` is the
+intentionally publishable record. Limitations: single-run exports only
+(no aggregation or overnight scheduling yet), scores/metrics are only
+as good as the persisted evidence, and runs predating durable receipts
+are capped at `INCOMPLETE` while still showing their recorded decision.
 
 ## Setup
 

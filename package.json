@@ -15,6 +15,8 @@
     "scan": "node src/cli.js scan",
     "once": "node src/cli.js once",
     "resume": "node src/cli.js resume",
+    "report": "node src/cli.js report",
+    "export": "node src/cli.js export",
     "coverage": "c8 --all --reporter=lcov --reporter=text node --test"
   },
   "dependencies": {

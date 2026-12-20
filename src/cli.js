@@ -9,6 +9,8 @@ import { runTirionTask } from "./tirion/worker.js";
 import { parseMutationReport } from "./mutation/parse.js";
 import { rankSurvivors, selectSurvivor } from "./mutation/rank.js";
 import { resumeOnce, runOnce } from "./once.js";
+import { generateMorningReport } from "./report/morning.js";
+import { generatePublicExport } from "./report/export.js";
 
 export const USAGE = `Night Witness commands:
   node src/cli.js once --id RUN_ID     prove one surviving gate mutation against main (live)
@@ -16,7 +18,9 @@ export const USAGE = `Night Witness commands:
   node src/cli.js smoke                live Scout -> Examiner handoff over src/gate.js
   node src/cli.js tirion-smoke         live headless Tirion worker in a scratch dir
   node src/cli.js scan                 run Stryker on src/gate.js, then print parsed counts + ranked survivors
-  node src/cli.js resume --id <runId>  resume an interrupted once run from its checkpoint + receipts`;
+  node src/cli.js resume --id <runId>  resume an interrupted once run from its checkpoint + receipts
+  node src/cli.js report --id <runId>  generate offline morning report (.state/<runId>/morning.md)
+  node src/cli.js export --id <runId>  export public-safe evidence to runs/<runId>/`;
 
 export function truncate(text, max = 800) {
   const value = String(text ?? "");
@@ -132,6 +136,12 @@ export async function cmdScan(deps = {}) {
   return strykerExit;
 }
 
+export function parseIdArg(rest) {
+  const inlineId = rest.find((a) => a.startsWith("--id="))?.slice("--id=".length);
+  const idIndex = rest.indexOf("--id");
+  return inlineId ?? (idIndex >= 0 ? rest[idIndex + 1] : undefined);
+}
+
 export async function main(argv = process.argv.slice(2), deps = {}) {
   (deps.loadEnvFileIfExists ?? loadEnvFileIfExists)();
   const [command = "doctor", ...rest] = argv;
@@ -154,11 +164,48 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
   if (command === "scan") return cmdScan(deps);
   if (command === "once" && rest.length === 2 && rest[0] === "--id") return runOnce(rest[1]);
   if (command === "resume") {
-    const inlineId = rest.find((a) => a.startsWith("--id="))?.slice("--id=".length);
-    const idIndex = rest.indexOf("--id");
-    const id = inlineId ?? (idIndex >= 0 ? rest[idIndex + 1] : undefined);
+    const id = parseIdArg(rest);
     if (!id) { log(USAGE); return 2; }
     return (deps.resumeOnce ?? resumeOnce)(id, deps.cwd ?? deps.rootDir ?? process.cwd(), deps.onceOverrides ?? {});
+  }
+  if (command === "export") {
+    const id = parseIdArg(rest);
+    if (!id) { log(USAGE); return 2; }
+    const rootDir = deps.cwd ?? deps.rootDir ?? process.cwd();
+    try {
+      const { data, cleanupPending } = await (deps.generatePublicExport ?? generatePublicExport)({
+        stateDir: join(rootDir, ".state"),
+        runsDir: join(rootDir, "runs"),
+        runId: id,
+      });
+      log(`export: runs/${id}/ (events.jsonl, summary.json, morning.md)`);
+      log(`verified decision: ${data.overall}`);
+      if (cleanupPending) log("cleanup pending: previous bundle backup retained for next invocation");
+      return 0;
+    } catch (error) {
+      (deps.errorLog ?? console.error)(`error: ${maskKnownSecrets(error.message, deps.env ?? process.env)}`);
+      return 1;
+    }
+  }
+  if (command === "report") {
+    const id = parseIdArg(rest);
+    if (!id) { log(USAGE); return 2; }
+    const rootDir = deps.cwd ?? deps.rootDir ?? process.cwd();
+    try {
+      const { data } = await (deps.generateMorningReport ?? generateMorningReport)({
+        stateDir: join(rootDir, ".state"),
+        runId: id,
+      });
+      log(`report: .state/${id}/morning.md`);
+      log(`decision: ${data.overall}`);
+      if (Number.isFinite(data.beforeScore) && Number.isFinite(data.afterScore)) {
+        log(`mutation score: ${(data.beforeScore * 100).toFixed(2)}% -> ${(data.afterScore * 100).toFixed(2)}% (${data.improvementPp > 0 ? "+" : ""}${data.improvementPp?.toFixed(2)} pp)`);
+      }
+      return 0;
+    } catch (error) {
+      (deps.errorLog ?? console.error)(`error: ${maskKnownSecrets(error.message, deps.env ?? process.env)}`);
+      return 1;
+    }
   }
   log(USAGE);
   return 2;
