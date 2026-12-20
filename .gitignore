@@ -12,3 +12,5 @@ reports/mutation/
 .scannerwork/
 runs/**/checkpoint.json
 runs/**/raw/**
+runs/.export-*-tmp-*/
+runs/.export-*-backup-*/

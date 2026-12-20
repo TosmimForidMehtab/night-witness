@@ -208,5 +208,23 @@ test("main dispatches doctor (with --live), passes deps through, and rejects unk
 
   assert.equal(await main(["bogus"], { log: cap.log, loadEnvFileIfExists: () => true }), 2);
   assert.match(cap.text(), /Night Witness commands:/);
+
+  let resumeArgs = null;
+  const resumeCode = await main(["resume", "--id", "run-9"], {
+    log: cap.log,
+    loadEnvFileIfExists: () => true,
+    cwd: "/work",
+    resumeOnce: async (...args) => { resumeArgs = args; return 9; },
+  });
+  assert.equal(resumeCode, 9);
+  assert.equal(resumeArgs[0], "run-9");
+  const resumeInline = await main(["resume", "--id=run-10"], {
+    log: cap.log,
+    loadEnvFileIfExists: () => true,
+    resumeOnce: async (...args) => { resumeArgs = args; return 0; },
+  });
+  assert.equal(resumeInline, 0);
+  assert.equal(resumeArgs[0], "run-10");
+  assert.equal(await main(["resume"], { log: cap.log, loadEnvFileIfExists: () => true, resumeOnce: async () => 0 }), 2);
   void join;
 });
