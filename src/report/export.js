@@ -132,7 +132,7 @@ function parseFingerprintIdentity(v) {
   const parts = v.split(":");
   if (parts.length < 6) return undefined;
   const [file, lineS, colS, endLineS, endColS, mutator] = parts;
-  const nums = [lineS, colS, endLineS, endColS].map((s) => /^\d+$/.test(s) ? Number(s) : NaN);
+  const nums = [lineS, colS, endLineS, endColS].map((s) => /^\d+$/.test(s) ? Number(s) : Number.NaN);
   if (nums.some((n) => !Number.isInteger(n) || n <= 0) || nums[2] < nums[0]) return undefined;
   return mutationIdentity({ file, line: nums[0], column: nums[1], mutator });
 }
@@ -677,7 +677,8 @@ function inspectBundle(dir, { deps = {} } = {}) {
  */
 export function assertManagedBundle(dir, { deps = {} } = {}) {
   const { unexpected } = inspectBundle(dir, { deps });
-  for (const entry of unexpected) {
+  const entry = unexpected[0];
+  if (entry) {
     throw new Error(`Refusing to replace export at ${dir}: unexpected ${entry.isDirectory() ? "directory" : "file"} "${entry.name}". Move it aside manually and retry; nothing was changed.`);
   }
 }
@@ -714,7 +715,8 @@ export function recoverInterruptedPublication({ runsDir, runId, deps = {} } = {}
   // check below has passed.
   const backupInfos = backupNames.map((name) => ({ name, info: inspectBundle(join(runsDir, name), { deps }) }));
   for (const { name, info } of backupInfos) {
-    for (const entry of info.unexpected) {
+    const entry = info.unexpected[0];
+    if (entry) {
       throw new Error(`Refusing to clean backup for run "${runId}" at ${join(runsDir, name)}: unexpected ${entry.isDirectory() ? "directory" : "file"} "${entry.name}". Move it aside manually and retry; nothing was changed.`);
     }
   }
@@ -724,7 +726,8 @@ export function recoverInterruptedPublication({ runsDir, runId, deps = {} } = {}
   const destExists = exists(destination);
   const destInfo = destExists ? inspectBundle(destination, { deps }) : null;
   if (destInfo) {
-    for (const entry of destInfo.unexpected) {
+    const entry = destInfo.unexpected[0];
+    if (entry) {
       throw new Error(`Refusing to replace export at ${destination}: unexpected ${entry.isDirectory() ? "directory" : "file"} "${entry.name}". Move it aside manually and retry; nothing was changed.`);
     }
   }
@@ -739,7 +742,8 @@ export function recoverInterruptedPublication({ runsDir, runId, deps = {} } = {}
   }
   for (const name of stagingNames) {
     const info = inspectBundle(join(runsDir, name), { deps });
-    for (const entry of info.unexpected) {
+    const entry = info.unexpected[0];
+    if (entry) {
       throw new Error(`Refusing to clean staging directory ${join(runsDir, name)} for run "${runId}": unexpected ${entry.isDirectory() ? "directory" : "file"} "${entry.name}". Move it aside manually and retry; nothing was changed.`);
     }
   }

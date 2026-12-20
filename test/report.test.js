@@ -11,6 +11,7 @@ import { main } from "../src/cli.js";
 import { acquireRunLock } from "../src/omega/run-lock.js";
 import { parseMutationReport } from "../src/mutation/parse.js";
 import {
+  compareAfterFiles,
   escapeMarkdown,
   formatDurationMs,
   generateMorningReport,
@@ -680,4 +681,28 @@ test("D5.3.1 presentation accuracy: survivors, recovery states, dedupe, patch an
   assert.match(noScout, /Behavior at risk \(Scout\):\*\* Unavailable/);
   const failedAuthoring = renderMorningReport({ ...data, receiptCounts: { completed: 0, failed: 1, intent: 0, corrupt: 0 } });
   assert.match(failedAuthoring, /\| Witness authoring \| ❌ Failed \(1 failed attempt\(s\)\) \|/);
+});
+
+test("S2871 after-N.json ordering is numeric and deterministic", () => {
+  assert.deepEqual(
+    ["after-10.json", "after-2.json", "after-1.json", "after-20.json"].sort(compareAfterFiles),
+    ["after-1.json", "after-2.json", "after-10.json", "after-20.json"],
+  );
+  assert.equal(compareAfterFiles("after-2.json", "after-10.json") < 0, true);
+  assert.equal(compareAfterFiles("after-10.json", "after-2.json") > 0, true);
+  assert.equal(compareAfterFiles("after-2.json", "after-2.json"), 0);
+  assert.deepEqual(
+    ["b.json", "after-2.json", "a.json"].sort(compareAfterFiles),
+    ["a.json", "after-2.json", "b.json"],
+    "non-matching names fall back to deterministic code-unit order",
+  );
+});
+
+test("S8786 reason extraction tolerates whitespace and skips empty REASON lines", async () => {
+  const { root, dir } = await genuineProvedRun();
+  rewriteJson(join(dir, "handoff.json"), (v) => {
+    v.verdict = "VERDICT: ACCEPT\r\nREASON:   \r\n  REASON:   spaced reason here  \r\n";
+  });
+  const { markdown } = await generateMorningReport({ stateDir: join(root, ".state"), runId: "genuine" });
+  assert.match(markdown, /Examiner reasoning:\*\* spaced reason here/);
 });

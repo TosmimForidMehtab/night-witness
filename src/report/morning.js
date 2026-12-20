@@ -396,8 +396,8 @@ export function computeReportData(loaded) {
 
   const firstTs = events.find((e) => typeof e.ts === "string")?.ts ?? null;
   const lastTs = [...events].reverse().find((e) => typeof e.ts === "string")?.ts ?? null;
-  const startMs = firstTs ? Date.parse(firstTs) : NaN;
-  const endMs = lastTs ? Date.parse(lastTs) : NaN;
+  const startMs = firstTs ? Date.parse(firstTs) : Number.NaN;
+  const endMs = lastTs ? Date.parse(lastTs) : Number.NaN;
   const elapsedMs = Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs ? endMs - startMs : null;
 
   const beforeScore = loaded.before.parsed?.mutationScore ?? null;
@@ -449,7 +449,7 @@ export function computeReportData(loaded) {
     claim: typeof handoff?.claim === "string" ? handoff.claim : null,
     verdictText: typeof handoff?.verdict === "string" ? handoff.verdict : null,
     artifacts: loaded.artifacts,
-    afterFiles: [...loaded.afterReports.values()].map((a) => a.file).sort(),
+    afterFiles: [...loaded.afterReports.values()].map((a) => a.file).sort(compareAfterFiles),
     receiptFiles: loaded.receipts.map((r) => r.file),
     eventsCount: events.length,
     replayRecorded: events.some((e) => e.action === "replay"),
@@ -472,11 +472,28 @@ function claimField(claim, label) {
   return null;
 }
 
+/**
+ * Deterministic ordering for `after-N.json` report filenames: numeric by
+ * attempt N (so after-2 sorts before after-10), with code-unit order as a
+ * deterministic fallback for equal or non-matching names.
+ */
+export function compareAfterFiles(a, b) {
+  const numA = /^after-(\d+)\.json$/.exec(a)?.[1];
+  const numB = /^after-(\d+)\.json$/.exec(b)?.[1];
+  if (numA !== undefined && numB !== undefined) {
+    const diff = Number(numA) - Number(numB);
+    if (diff !== 0) return diff;
+  }
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function reasonLine(verdictText) {
   if (typeof verdictText !== "string") return null;
-  for (const line of verdictText.split(/\r?\n/)) {
-    const match = /^REASON:\s*(.*)$/.exec(line.trim());
-    if (match && match[1].trim() !== "") return match[1].trim();
+  for (const rawLine of verdictText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith("REASON:")) continue;
+    const reason = line.slice("REASON:".length).trim();
+    if (reason !== "") return reason;
   }
   return null;
 }
