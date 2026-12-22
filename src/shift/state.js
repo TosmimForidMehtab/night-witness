@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, appendFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, truncateSync, writeFileSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { assertSafeShiftId, shiftDir } from "./queue.js";
@@ -177,21 +177,97 @@ export function persistShiftState(stateDir, state) {
 }
 
 /**
+ * Inspect an existing event log before appending. Every complete
+ * record must be valid JSON with the next contiguous sequence number;
+ * corruption in any complete/earlier record is an explicit error and
+ * is never discarded. Only an unterminated, unparseable final segment
+ * (a crash-torn trailing append) may be truncated back to the last
+ * complete record; a parseable final record that merely lacks its
+ * newline is preserved and terminated instead. A parseable trailing
+ * record is never treated as torn: a shape or sequence mismatch is
+ * corruption and is rejected with the original file preserved. Only
+ * genuinely incomplete, unparseable trailing JSON may be truncated
+ * (and only when allowIncompleteTrailing is set, i.e. when appending).
+ */
+function inspectShiftEventLog(content, file, { allowIncompleteTrailing = true } = {}) {
+  const corrupt = (detail) => new Error(`Corrupt shift event log at ${file}: ${detail}. Refusing to append; existing records were preserved.`);
+  if (content === "") return { seq: 1, truncateToBytes: null, terminateWithNewline: false };
+  const terminated = content.endsWith("\n");
+  const segments = content.split("\n");
+  const trailing = terminated ? null : segments.pop();
+  let seq = 1;
+  const validateRecord = (raw, lineNumber, label) => {
+    if (!raw.trim()) return;
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw corrupt(`${label} at line ${lineNumber} is not valid JSON`);
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw corrupt(`${label} at line ${lineNumber} is not an event object`);
+    }
+    if (parsed.seq !== seq) {
+      throw corrupt(`${label} at line ${lineNumber} has seq ${JSON.stringify(parsed.seq)}, expected ${seq}`);
+    }
+    seq += 1;
+  };
+  segments.forEach((line, index) => validateRecord(line, index + 1, "invalid complete record"));
+  if (trailing === null) return { seq, truncateToBytes: null, terminateWithNewline: false };
+  const prefix = content.slice(0, content.length - trailing.length);
+  const prefixBytes = Buffer.byteLength(prefix, "utf8");
+  if (!trailing.trim()) return { seq, truncateToBytes: prefixBytes, terminateWithNewline: false };
+  let parsed;
+  try {
+    parsed = JSON.parse(trailing);
+  } catch {
+    if (!allowIncompleteTrailing) {
+      throw corrupt(`incomplete trailing record at line ${segments.length + 1} is not valid JSON`);
+    }
+    return { seq, truncateToBytes: prefixBytes, terminateWithNewline: false };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw corrupt(`invalid trailing record at line ${segments.length + 1} is not an event object`);
+  }
+  if (parsed.seq !== seq) {
+    throw corrupt(`invalid trailing record at line ${segments.length + 1} has seq ${JSON.stringify(parsed.seq)}, expected ${seq}`);
+  }
+  return { seq: seq + 1, truncateToBytes: null, terminateWithNewline: true };
+}
+
+/**
+ * Validate the complete shift event history without modifying it.
+ * Unlike append-time inspection, an incomplete trailing record is
+ * reported rather than truncated. Returns { seq, records } where seq
+ * is the next sequence number.
+ */
+export function validateShiftEventLog(stateDir, shiftId) {
+  assertSafeShiftId(shiftId);
+  const file = shiftEventsPath(stateDir, shiftId);
+  if (!existsSync(file)) return { seq: 1, records: 0 };
+  const inspection = inspectShiftEventLog(readFileSync(file, "utf8"), file, { allowIncompleteTrailing: false });
+  return { seq: inspection.seq, records: inspection.seq - 1 };
+}
+
+/**
  * Append one structured event to the shift's append-only history.
  * Fields are caller-controlled safe values only (no secrets, prompts,
  * or model responses belong here); `ts` comes from the caller's clock.
- * Returns the appended entry (with its sequence number).
+ * An incomplete trailing record left by a torn append is reconciled
+ * first (see inspectShiftEventLog); complete records are preserved
+ * byte-for-byte. Returns the appended entry (with its sequence number).
  */
 export function appendShiftEvent(stateDir, state, fields, ts) {
   const dir = shiftDir(stateDir, state.shiftId);
   mkdirSync(dir, { recursive: true });
   const file = shiftEventsPath(stateDir, state.shiftId);
-  let seq = 1;
+  let inspection = { seq: 1, truncateToBytes: null, terminateWithNewline: false };
   if (existsSync(file)) {
-    seq = readFileSync(file, "utf8").split("\n").filter((l) => l.trim() !== "").length + 1;
+    inspection = inspectShiftEventLog(readFileSync(file, "utf8"), file);
+    if (inspection.truncateToBytes !== null) truncateSync(file, inspection.truncateToBytes);
   }
   const entry = {
-    seq,
+    seq: inspection.seq,
     ts,
     elapsedMs: Math.max(0, Date.parse(ts) - Date.parse(state.startedAt)),
     shiftId: state.shiftId,
@@ -202,7 +278,7 @@ export function appendShiftEvent(stateDir, state, fields, ts) {
     ...(fields.nextCycleAt !== undefined ? { nextCycleAt: fields.nextCycleAt } : {}),
     ...(fields.detail !== undefined ? { detail: fields.detail } : {}),
   };
-  appendFileSync(file, `${JSON.stringify(entry)}\n`);
+  appendFileSync(file, `${inspection.terminateWithNewline ? "\n" : ""}${JSON.stringify(entry)}\n`);
   return entry;
 }
 

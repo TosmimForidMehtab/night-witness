@@ -957,3 +957,160 @@ test("E2.2 missing terminal events are recovered exactly once with original time
   assert.equal(failedTerminal[0].result, "gate-failed");
   assert.equal(failedTerminal[0].ts, failed.completedAt);
 });
+
+test("E2.3 zero-success shifts emit exactly one shift-failed terminal event, including legacy evidence", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock });
+  const okSonar = services.readSonar;
+  let sonarCalls = 0;
+  services.readSonar = async (sha) => {
+    sonarCalls += 1;
+    if (sonarCalls === 1) return okSonar(sha);
+    throw new Error("Sonar unavailable");
+  };
+  const state = await createAndRunShift({
+    stateDir, root, shiftId: "night-zero-success",
+    durationMs: 20 * 60000, intervalMs: 10 * 60000, services,
+  });
+  assert.equal(state.status, "failed");
+  assert.equal(state.counters.successfulCycles, 0);
+  const eventsPath = shiftEventsPath(stateDir, "night-zero-success");
+  const statePath = shiftStatePath(stateDir, "night-zero-success");
+  const terminalEvents = () => readShiftEvents(stateDir, "night-zero-success")
+    .filter((e) => e.action === "shift-completed" || e.action === "shift-failed");
+  assert.equal(terminalEvents().length, 1, "exactly one terminal event");
+  assert.equal(terminalEvents()[0].action, "shift-failed");
+  assert.equal(terminalEvents()[0].result, state.lastError.code);
+  assert.equal(terminalEvents()[0].ts, state.completedAt);
+  const beforeResume = readFileSync(statePath, "utf8") + readFileSync(eventsPath, "utf8");
+  await resumeShift({ stateDir, root, shiftId: "night-zero-success", services });
+  assert.equal(readFileSync(statePath, "utf8") + readFileSync(eventsPath, "utf8"), beforeResume);
+  assert.equal(terminalEvents().length, 1);
+
+  // Pre-E2.3 evidence compatibility: the same failed shift recorded its
+  // terminal event as shift-completed/result=failed. Recovery must
+  // recognize that terminal evidence instead of appending a second one.
+  const legacyLines = readFileSync(eventsPath, "utf8").trim().split("\n").map((line) => {
+    const entry = JSON.parse(line);
+    return entry.action === "shift-failed"
+      ? JSON.stringify({ ...entry, action: "shift-completed", result: "failed" })
+      : line;
+  });
+  writeFileSync(eventsPath, `${legacyLines.join("\n")}\n`);
+  const legacyBefore = readFileSync(statePath, "utf8") + readFileSync(eventsPath, "utf8");
+  await resumeShift({ stateDir, root, shiftId: "night-zero-success", services });
+  assert.equal(readFileSync(statePath, "utf8") + readFileSync(eventsPath, "utf8"), legacyBefore);
+  assert.equal(terminalEvents().length, 1);
+  assert.equal(terminalEvents()[0].action, "shift-completed");
+  assert.equal(terminalEvents()[0].result, "failed");
+});
+
+test("E2.3 a partially written trailing event is reconciled before terminal recovery", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock, survivors: [survivorA] });
+  const completed = await createAndRunShift({
+    stateDir, root, shiftId: "night-partial-terminal",
+    durationMs: 10 * 60000, intervalMs: 10 * 60000, services,
+  });
+  assert.equal(completed.status, "completed");
+  const statePath = shiftStatePath(stateDir, "night-partial-terminal");
+  const eventsPath = shiftEventsPath(stateDir, "night-partial-terminal");
+  const completeLines = readFileSync(eventsPath, "utf8").trim().split("\n")
+    .filter((line) => JSON.parse(line).action !== "shift-completed");
+  const completeEvents = completeLines.map((line) => JSON.parse(line));
+  const partial = `{"seq":${completeLines.length + 1},"ts":"${completed.completedAt}","action":"shift-com`;
+  writeFileSync(eventsPath, `${completeLines.join("\n")}\n${partial}`);
+  const stateBefore = readFileSync(statePath, "utf8");
+  const resumed = await resumeShift({ stateDir, root, shiftId: "night-partial-terminal", services });
+  assert.equal(resumed.outcome, "already-completed");
+  assert.equal(readFileSync(statePath, "utf8"), stateBefore, "terminal state and completedAt unchanged");
+  const rawLines = readFileSync(eventsPath, "utf8").split("\n").filter((l) => l.trim() !== "");
+  const parsed = rawLines.map((line) => JSON.parse(line));
+  assert.deepEqual(parsed.slice(0, completeEvents.length), completeEvents, "all complete records preserved exactly");
+  assert.deepEqual(parsed.map((e) => e.seq), parsed.map((_, i) => i + 1), "sequence remains contiguous");
+  const terminal = parsed.filter((e) => e.action === "shift-completed" || e.action === "shift-failed");
+  assert.equal(terminal.length, 1, "exactly one valid terminal event");
+  assert.equal(terminal[0].action, "shift-completed");
+  assert.equal(terminal[0].result, "completed");
+  assert.equal(terminal[0].ts, completed.completedAt);
+  const recoveredBytes = readFileSync(statePath, "utf8") + readFileSync(eventsPath, "utf8");
+  await resumeShift({ stateDir, root, shiftId: "night-partial-terminal", services });
+  assert.equal(readFileSync(statePath, "utf8") + readFileSync(eventsPath, "utf8"), recoveredBytes, "subsequent resume is byte-for-byte idempotent");
+});
+
+test("E2.3 corruption in an earlier event record is refused without discarding evidence", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock, survivors: [survivorA] });
+  await createAndRunShift({
+    stateDir, root, shiftId: "night-earlier-corrupt",
+    durationMs: 10 * 60000, intervalMs: 10 * 60000, services,
+  });
+  const statePath = shiftStatePath(stateDir, "night-earlier-corrupt");
+  const eventsPath = shiftEventsPath(stateDir, "night-earlier-corrupt");
+  const lines = readFileSync(eventsPath, "utf8").trim().split("\n")
+    .filter((line) => JSON.parse(line).action !== "shift-completed");
+  lines[1] = "{\"seq\":2,\"action\":";
+  writeFileSync(eventsPath, `${lines.join("\n")}\n`);
+  const before = readFileSync(statePath, "utf8") + readFileSync(eventsPath, "utf8");
+  await assert.rejects(
+    resumeShift({ stateDir, root, shiftId: "night-earlier-corrupt", services }),
+    /Corrupt shift event log.*line 2/,
+  );
+  assert.equal(readFileSync(statePath, "utf8") + readFileSync(eventsPath, "utf8"), before, "corrupt earlier evidence preserved untouched");
+});
+
+test("E2.4 a parseable trailing record with the wrong seq is rejected and preserved, not truncated", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock, survivors: [survivorA] });
+  const completed = await createAndRunShift({
+    stateDir, root, shiftId: "night-wrong-seq-trailing",
+    durationMs: 10 * 60000, intervalMs: 10 * 60000, services,
+  });
+  assert.equal(completed.status, "completed");
+  const statePath = shiftStatePath(stateDir, "night-wrong-seq-trailing");
+  const eventsPath = shiftEventsPath(stateDir, "night-wrong-seq-trailing");
+  const completeLines = readFileSync(eventsPath, "utf8").trim().split("\n")
+    .filter((line) => JSON.parse(line).action !== "shift-completed");
+  const wrongSeqRecord = JSON.stringify({
+    seq: 999,
+    ts: completed.completedAt,
+    elapsedMs: 600000,
+    shiftId: "night-wrong-seq-trailing",
+    cycle: completed.currentCycle,
+    action: "shift-completed",
+    result: "completed",
+  });
+  writeFileSync(eventsPath, `${completeLines.join("\n")}\n${wrongSeqRecord}`);
+  const before = readFileSync(statePath, "utf8") + readFileSync(eventsPath, "utf8");
+  await assert.rejects(
+    resumeShift({ stateDir, root, shiftId: "night-wrong-seq-trailing", services }),
+    /Corrupt shift event log.*trailing record.*seq 999, expected 13/,
+  );
+  assert.equal(readFileSync(statePath, "utf8") + readFileSync(eventsPath, "utf8"), before, "missequenced trailing record preserved byte-for-byte");
+});
+
+test("E2.4 existing terminal evidence does not bypass earlier-record validation", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock, survivors: [survivorA] });
+  await createAndRunShift({
+    stateDir, root, shiftId: "night-terminal-corrupt-history",
+    durationMs: 10 * 60000, intervalMs: 10 * 60000, services,
+  });
+  const statePath = shiftStatePath(stateDir, "night-terminal-corrupt-history");
+  const eventsPath = shiftEventsPath(stateDir, "night-terminal-corrupt-history");
+  const lines = readFileSync(eventsPath, "utf8").trim().split("\n");
+  assert.equal(JSON.parse(lines.at(-1)).action, "shift-completed", "terminal event present before corruption");
+  lines[1] = "{\"seq\":2,\"action\":";
+  writeFileSync(eventsPath, `${lines.join("\n")}\n`);
+  const before = readFileSync(statePath, "utf8") + readFileSync(eventsPath, "utf8");
+  await assert.rejects(
+    resumeShift({ stateDir, root, shiftId: "night-terminal-corrupt-history", services }),
+    /Corrupt shift event log.*line 2/,
+  );
+  assert.equal(readFileSync(statePath, "utf8") + readFileSync(eventsPath, "utf8"), before, "malformed history reported without rewriting evidence");
+});

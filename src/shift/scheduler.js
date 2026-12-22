@@ -29,6 +29,7 @@ import {
   persistShiftState,
   readShiftEvents,
   shiftStatePath,
+  validateShiftEventLog,
 } from "./state.js";
 
 /**
@@ -131,8 +132,8 @@ function persist(ctx) {
   persistShiftState(ctx.stateDir, ctx.state);
 }
 
-function emit(ctx, fields) {
-  const entry = appendShiftEvent(ctx.stateDir, ctx.state, fields, ctx.services.now());
+function emit(ctx, fields, ts = ctx.services.now()) {
+  const entry = appendShiftEvent(ctx.stateDir, ctx.state, fields, ts);
   ctx.services.log(`[${ctx.state.shiftId}] ${entry.action} cycle=${entry.cycle}`
     + `${entry.result !== undefined ? ` result=${entry.result}` : ""}`
     + `${entry.nextCycleAt ? ` next=${entry.nextCycleAt}` : ""}`);
@@ -150,7 +151,34 @@ function failShift(ctx, code) {
   ctx.state.activeChildRunId = null;
   ctx.state.lastError = { code, at: ctx.services.now() };
   persist(ctx);
-  emit(ctx, { action: "shift-failed", result: code });
+  emitTerminalEvent(ctx);
+}
+
+/**
+ * The one terminal-event construction shared by normal completion,
+ * failure, and recovery. Failed shifts — including a shift whose
+ * successful-cycle count is zero — always use shift-failed with the
+ * persisted failure code; successful/degraded shifts use
+ * shift-completed with the persisted status.
+ */
+function terminalEventFields(state) {
+  if (state.status === "failed") {
+    return { action: "shift-failed", result: state.lastError?.code ?? "failed" };
+  }
+  return { action: "shift-completed", result: state.status };
+}
+
+function emitTerminalEvent(ctx) {
+  return emit(ctx, terminalEventFields(ctx.state), ctx.state.completedAt);
+}
+
+function isRecordedTerminalEvent(entry, state, fields) {
+  if (entry.action === fields.action && entry.result === fields.result) return true;
+  // Compatibility with pre-E2.3 evidence: a zero-success shift was
+  // persisted as failed but emitted shift-completed/result=failed.
+  // That is already terminal evidence, so recovery must not add a
+  // second terminal event alongside it.
+  return state.status === "failed" && entry.action === "shift-completed" && entry.result === "failed";
 }
 
 /**
@@ -158,18 +186,22 @@ function failShift(ctx, code) {
  * state and appending its event. Persisted state is authoritative:
  * the missing event is appended exactly once, timestamped with the
  * original completedAt, and the state file is not rewritten. When the
- * expected terminal event is already present this is a no-op, so
- * repeated terminal resume stays byte-for-byte idempotent.
+ * expected terminal event is already present the full history is
+ * validated first (earlier malformed records are reported, never
+ * rewritten), so repeated terminal resume stays byte-for-byte
+ * idempotent for valid evidence.
  */
 function reconcileTerminalEvent(ctx) {
   const { state } = ctx;
   if (state.status === "running") return false;
-  const action = state.status === "failed" ? "shift-failed" : "shift-completed";
-  const result = state.status === "failed" ? (state.lastError?.code ?? "failed") : state.status;
+  const fields = terminalEventFields(state);
   const alreadyRecorded = readShiftEvents(ctx.stateDir, state.shiftId)
-    .some((entry) => entry.action === action && entry.result === result);
-  if (alreadyRecorded) return false;
-  appendShiftEvent(ctx.stateDir, state, { action, result }, state.completedAt);
+    .some((entry) => isRecordedTerminalEvent(entry, state, fields));
+  if (alreadyRecorded) {
+    validateShiftEventLog(ctx.stateDir, state.shiftId);
+    return false;
+  }
+  appendShiftEvent(ctx.stateDir, state, fields, state.completedAt);
   return true;
 }
 
@@ -687,7 +719,7 @@ async function runLoop(ctx) {
     state.completedAt = ctx.services.now();
     state.nextCycleAt = null;
     persist(ctx);
-    emit(ctx, { action: "shift-completed", result: state.status });
+    emitTerminalEvent(ctx);
   }
   return state;
 }
