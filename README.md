@@ -194,9 +194,41 @@ view each new file's contents (for example
 paths or secrets slipped through, and only then stage
 `runs/<runId>/`. `.state/` stays gitignored; `runs/` is the
 intentionally publishable record. Limitations: single-run exports only
-(no aggregation or overnight scheduling yet), scores/metrics are only
+(no overnight scheduling yet; see the work queue below), scores/metrics are only
 as good as the persisted evidence, and runs predating durable receipts
 are capped at `INCOMPLETE` while still showing their recorded decision.
+
+### Overnight work queue (Milestone E1)
+
+`src/shift/queue.js` provides deterministic, duplicate-free work
+selection for a future overnight scheduler — the scheduler loop itself
+is a later milestone and is not yet implemented. A shift pins one
+source commit and runner revision; eligible survivors (`src/gate.js`
+only, status `Survived`) enter `.state/shifts/<shiftId>/queue.json`
+in the existing ranking order, deduplicated, each identified by
+`<sourceSha>:<full mutation fingerprint>` (never numeric Stryker
+ids). Queue state is private and gitignored, written atomically under
+a per-shift lock. `claimNextWork` persists the claim and a stable
+deterministic child run ID *before* the caller starts anything; a
+restart surfaces the interrupted item as `recovery-required`,
+classified from validated persisted evidence (`no-child` → start the
+same child; `resumable` → `resumeOnce` reuses receipts/checkpoints;
+`finished` → read the child's decision; `incomplete`/`corrupt` →
+scheduler/human policy, never an automatic reset or fresh worker). `completeWork`
+finalizes items as `proved`/`held`; they never re-enter, and an
+exhausted queue returns an explicit `no-work` result. Corrupt state,
+incompatible schema versions, and source/runner mismatches are always
+refused explicitly. The single-case runner accepts an optional
+`targetWork` contract `{ fingerprint, sourceSha, runnerRevision }`
+to process exactly one requested mutation at the pinned revisions
+(fail-closed on pin drift or missing/duplicate/unsupported matches
+across the whole fresh report, never silently falling back);
+untargeted `once` behavior is unchanged.
+
+Limitations: no scheduler, overnight loop, or shift CLI yet; the queue
+holds one in-progress item at a time by design; items are snapshotted
+at queue creation from the pinned source (new survivors found later
+need a new shift).
 
 ## Setup
 
@@ -279,6 +311,7 @@ src/omega/receipts.js  durable Tirion authoring receipts under .state/<runId>/ (
 src/tirion/worker.js   headless Tirion via CommandSubagentRunner (recipe 52)
 src/mutation/parse.js  Stryker JSON parser (survivors separated from holds)
 src/mutation/rank.js   deterministic survivor ranking by mutator severity
+src/shift/queue.js     durable deterministic overnight work queue (E1; scheduling is a future milestone)
 stryker.conf.json      mutation config (src/gate.js only, command runner)
 sonar-project.properties  SonarQube Cloud sources/tests/LCOV/exclusions
 .github/workflows/ci.yml  test + coverage + Sonar scan (token scoped to scan step)

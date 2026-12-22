@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { requireModel } from "./config.js";
 import { maskKnownSecrets } from "./doctor.js";
-import { cleanSuite, confirmKill, gitExecutable, prepareSnapshot, replayWitness, scanSnapshot } from "./mutation/proof.js";
+import { cleanSuite, confirmKill, gitExecutable, isSupportedGateMutation, prepareSnapshot, replayWitness, scanSnapshot } from "./mutation/proof.js";
 import { parseMutationReport } from "./mutation/parse.js";
 import { rankSurvivors, selectSurvivor } from "./mutation/rank.js";
 import { resumeCase, runCase } from "./omega/case.js";
@@ -87,15 +87,83 @@ async function prove({ scratch, snapshot, dir, evidence, baselinePasses, record,
   return { status: "HOLD", reason: feedback };
 }
 
+/**
+ * Explicit targeted-execution contract for shift work (E1.1):
+ * `{ fingerprint, sourceSha, runnerRevision }` — all three required.
+ * A bare targetFingerprint without pins is refused before any state,
+ * network, snapshot, model, or worker activity.
+ */
+function parseTargetWork(overrides) {
+  const legacy = overrides.targetFingerprint !== undefined;
+  const targetWork = overrides.targetWork ?? null;
+  if (targetWork === null) {
+    if (legacy) {
+      throw new Error("Targeted execution requires an explicit targetWork contract with expected source SHA and runner revision pins; targetFingerprint alone is not accepted.");
+    }
+    return null;
+  }
+  if (typeof targetWork !== "object" || Array.isArray(targetWork)) {
+    throw new Error("targetWork must be an object { fingerprint, sourceSha, runnerRevision }.");
+  }
+  for (const field of ["fingerprint", "sourceSha", "runnerRevision"]) {
+    if (typeof targetWork[field] !== "string" || targetWork[field].trim() === "") {
+      throw new Error(`targetWork.${field} is required (non-empty string); targeted execution requires expected source SHA and runner revision pins.`);
+    }
+  }
+  return { fingerprint: targetWork.fingerprint, sourceSha: targetWork.sourceSha, runnerRevision: targetWork.runnerRevision };
+}
+
 async function trial(context) {
   const { root, sha, snapshot, dir, record, runId, stateDir, services, runnerRevision } = context;
+  if (context.targetWork) {
+    // Revision pins are enforced before Sonar, snapshot, scan, model, or
+    // worker activity: targeted work runs only at the exact revisions
+    // the queue pinned when the item was claimed.
+    if (sha !== context.targetWork.sourceSha) {
+      return { status: "HOLD", reason: `Targeted work source revision mismatch: expected pinned ${context.targetWork.sourceSha}, local main is ${sha}; refusing to run.` };
+    }
+    if (runnerRevision !== context.targetWork.runnerRevision) {
+      return { status: "HOLD", reason: `Targeted work runner revision mismatch: expected pinned ${context.targetWork.runnerRevision}, HEAD is ${runnerRevision}; refusing to run.` };
+    }
+  }
   const sonar = await services.readSonar(sha);
   record("sonar", { gate: sonar.gate, coverage: sonar.coverage, analysisId: sonar.analysisId });
   services.prepareSnapshot(root, snapshot, sha);
   const baselinePasses = cleanSuite(snapshot);
   const before = services.scanSnapshot(snapshot, join(dir, "before.json"));
   record("baseline", { passes: baselinePasses, counts: before.counts });
-  const survivor = selectSurvivor(rankSurvivors(before.survivors.filter(item => item.file === "src/gate.js")));
+  const eligible = before.survivors.filter(item => item.file === "src/gate.js");
+  const targetWork = context.targetWork ?? null;
+  let survivor;
+  if (targetWork !== null) {
+    // Targeted selection (E1 shift queue): match against the COMPLETE
+    // parsed mutations across the whole report — exactly one match,
+    // Survived, allowlisted, and replay-supported. Missing, changed,
+    // duplicate/contradictory, or unsupported targets refuse closed
+    // before any model or worker call; never fall back.
+    const shown = targetWork.fingerprint.replace(/\s+/g, " ").slice(0, 200);
+    const matches = (before.mutations ?? []).filter(item => item.fingerprint === targetWork.fingerprint);
+    if (matches.length !== 1) {
+      return {
+        status: "HOLD",
+        reason: matches.length === 0
+          ? `Requested mutation ${shown} was not found in the fresh mutation report at the pinned source; refusing to substitute another mutation.`
+          : `Requested mutation ${shown} matched ${matches.length} mutations in the fresh report (duplicate or contradictory fingerprint); refusing to substitute another mutation.`,
+      };
+    }
+    if (!isSupportedGateMutation(matches[0])) {
+      return { status: "HOLD", reason: `Requested mutation ${shown} is not a supported eligible survivor (status ${matches[0].status}, file ${matches[0].file}); refusing to substitute another mutation.` };
+    }
+    // Validate the range against the actual pinned snapshot line before
+    // any model or worker call: bounds and exact original substring.
+    const pinnedSource = readFileSync(join(snapshot, matches[0].file), "utf8");
+    if (!isSupportedGateMutation(matches[0], pinnedSource)) {
+      return { status: "HOLD", reason: `Requested mutation ${shown} range does not match the pinned source content; refusing to substitute another mutation.` };
+    }
+    survivor = matches[0];
+  } else {
+    survivor = selectSurvivor(rankSurvivors(eligible));
+  }
   if (!survivor) return { status: "HOLD", reason: "No surviving mutation in src/gate.js." };
   record("selected", { fingerprint: survivor.fingerprint, original: survivor.original, replacement: survivor.replacement });
   const evidence = {
@@ -130,6 +198,7 @@ async function trial(context) {
 
 async function runOnceLocked(runId, root = process.cwd(), overrides = {}) {
   assertSafeRunId(runId);
+  const targetWork = parseTargetWork(overrides);
   const services = { readSonar, prepareSnapshot, scanSnapshot, ...overrides };
   services.model ??= requireModel();
   const git = (...args) => execFileSync(gitExecutable(), args, { cwd: root, encoding: "utf8" }).trim();
@@ -149,7 +218,7 @@ async function runOnceLocked(runId, root = process.cwd(), overrides = {}) {
   try {
     const runnerRevision = git("rev-parse", "HEAD");
     record("start", { sha, runner: runnerRevision, pid: process.pid });
-    const decision = await trial({ root, sha, snapshot, dir, record, scratch, runId, stateDir, services, runnerRevision });
+    const decision = await trial({ root, sha, snapshot, dir, record, scratch, runId, stateDir, services, runnerRevision, targetWork });
     record("decision", decision);
     return decision.status === "PROVED" ? 0 : 1;
   } catch (error) {
@@ -469,6 +538,11 @@ async function resumeOnceLocked(runId, root = process.cwd(), overrides = {}) {
  * evidence modification (runOnce's existing run-directory refusal is
  * preserved inside runOnceLocked) and released in a finally block. A
  * contended run rejects with LockError before any model/worker/scan call.
+ *
+ * `overrides.targetWork` (E1.1) optionally requests one specific
+ * eligible mutation by full fingerprint, pinned to expected source
+ * SHA and runner revision; standalone behavior is unchanged when it
+ * is not supplied.
  */
 export async function runOnce(runId, root = process.cwd(), overrides = {}) {
   const stateDir = join(root, ".state");
