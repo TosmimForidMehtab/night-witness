@@ -17,6 +17,9 @@
     "resume": "node src/cli.js resume",
     "report": "node src/cli.js report",
     "export": "node src/cli.js export",
+    "shift": "node src/cli.js shift",
+    "shift:resume": "node src/cli.js shift-resume",
+    "shift:status": "node src/cli.js shift-status",
     "coverage": "c8 --all --reporter=lcov --reporter=text node --test"
   },
   "dependencies": {

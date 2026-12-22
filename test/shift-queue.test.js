@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   childRunIdFor,
+  OUTCOME_REASON_DESCRIPTIONS,
   claimNextWork,
   completeWork,
   createShiftQueue,
@@ -225,7 +226,8 @@ test("proved and held items are never selected again; exhaustion is explicit no-
   assert.equal(first.item.mutator, "ConditionalExpression");
   const proved = completeWork({ ...base, childRunId: first.childRunId, outcome: "proved", reason: "killed" });
   assert.equal(proved.status, "proved");
-  assert.equal(proved.outcome.reason, "killed");
+  assert.equal(proved.outcome.reasonCode, "mutation_killed");
+  assert.equal(proved.outcome.reason, OUTCOME_REASON_DESCRIPTIONS.mutation_killed);
 
   const second = claimNextWork(base);
   assert.equal(second.outcome, "claimed");
@@ -306,7 +308,8 @@ test("completeWork refuses unknown, unclaimed, and already-final items", (t) => 
   const claim = claimNextWork(base);
   completeWork({ ...base, childRunId: claim.childRunId, outcome: "held", reason: "  multi\nline reason " });
   const finalized = loadShiftQueue(base).items[0];
-  assert.equal(finalized.outcome.reason, "multi line reason", "reason sanitized to one line");
+  assert.equal(finalized.outcome.reasonCode, "other", "unstructured reason text is classified, never persisted verbatim");
+  assert.equal(finalized.outcome.reason, OUTCOME_REASON_DESCRIPTIONS.other);
   assert.throws(() => completeWork({ ...base, childRunId: claim.childRunId, outcome: "proved" }), /not in_progress/);
 });
 
@@ -419,15 +422,16 @@ test("E1.1 outcome reasons redact known credentials and credential assignments",
   try {
     const done = completeWork({
       ...base, childRunId: claim.childRunId, outcome: "held",
-      reason: "failed token=supersecretvalue12345 api_key=abc12345xyz Bearer abcdefghij password=hunter2secret NVIDIA_API_KEY=sample synthetic-sentinel Authorization: Bearer synthetic-bearer-value password=\"synthetic quoted secret\"",
+      reason: "failed token=supersecretvalue12345 api_key=abc12345xyz Bearer abcdefghij password=hunter2secret NVIDIA_API_KEY=sample synthetic-sentinel Authorization: Bearer synthetic-bearer-value password=\"synthetic quoted secret\" Authorization: Basic c2VudGluZWw6c2VudGluZWw= token_field={\"token\":\"json-sentinel-value\"}",
     });
     assert.ok(!done.outcome.reason.includes("supersecretvalue12345"));
     assert.ok(!done.outcome.reason.includes("abc12345xyz"));
     assert.ok(!done.outcome.reason.includes("abcdefghij"));
     assert.ok(!done.outcome.reason.includes("hunter2secret"));
-    assert.match(done.outcome.reason, /\*\*\*/);
+    assert.ok(Object.hasOwn(OUTCOME_REASON_DESCRIPTIONS, done.outcome.reasonCode), "only allowlisted structured reason codes persist");
+    assert.equal(done.outcome.reason, OUTCOME_REASON_DESCRIPTIONS[done.outcome.reasonCode]);
     const persisted = readFileSync(queuePath, "utf8");
-    for (const sentinel of ["supersecretvalue12345", "abc12345xyz", "abcdefghij", "hunter2secret", "sample synthetic-sentinel", "synthetic-bearer-value", "synthetic quoted secret"]) {
+    for (const sentinel of ["supersecretvalue12345", "abc12345xyz", "abcdefghij", "hunter2secret", "sample synthetic-sentinel", "synthetic-bearer-value", "synthetic quoted secret", "c2VudGluZWw6c2VudGluZWw=", "json-sentinel-value"]) {
       assert.ok(!persisted.includes(sentinel), `sentinel must never persist in queue JSON: ${sentinel}`);
     }
   } finally {

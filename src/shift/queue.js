@@ -106,19 +106,42 @@ function isValidTimestamp(value) {
   return typeof value === "string" && value !== "" && !Number.isNaN(Date.parse(value));
 }
 
+/**
+ * Allowlisted outcome reason codes and their safe descriptions. Only
+ * these structured values are ever persisted for queue outcomes —
+ * arbitrary provider/model error text (which may embed credentials in
+ * any format: Basic/Bearer authorization, JSON fields, prefixed env
+ * assignments, quoted multiword values) is classified on a
+ * secret-masked copy and never stored.
+ */
+export const OUTCOME_REASON_DESCRIPTIONS = {
+  mutation_killed: "The witness test killed the selected mutation.",
+  examiner_hold: "The examiner held the case.",
+  worker_failed: "The worker failed to author a valid witness test.",
+  authoring_uncertain: "Authoring outcome is uncertain and requires reconciliation.",
+  verification_failed: "Independent verification did not confirm the outcome.",
+  gate_failed: "A required gate or evidence check failed.",
+  recovery_required: "Recovery evidence is incomplete or corrupt; held for human review.",
+  manual_hold: "Held for human review.",
+  other: "Recorded outcome; see the private run evidence.",
+};
+
+export function reasonCodeFor(reason) {
+  const t = String(reason ?? "").toLowerCase();
+  if (t.includes("kill") || t.includes("caught the selected")) return "mutation_killed";
+  if (t.includes("uncertain")) return "authoring_uncertain";
+  if (t.includes("recover")) return "recovery_required";
+  if (t.includes("examiner")) return "examiner_hold";
+  if (t.includes("worker")) return "worker_failed";
+  if (t.includes("verif") || t.includes("replay") || t.includes("clean suite") || t.includes("assertion")) return "verification_failed";
+  if (t.includes("gate") || t.includes("sonar") || t.includes("evidence") || t.includes("mismatch") || t.includes("source revision")) return "gate_failed";
+  if (t.includes("hold") || t.includes("held")) return "manual_hold";
+  return "other";
+}
+
 function sanitizeReason(reason) {
-  if (typeof reason !== "string") return null;
-  let text = maskKnownSecrets(reason);
-  // Authorization headers first (their value may be a Bearer token that
-  // a generic assignment regex would only partially consume), then any
-  // credential assignment — including prefixed names like
-  // NVIDIA_API_KEY and quoted values containing spaces.
-  text = text.replace(/Authorization\s*:\s*(?:Bearer\s+)?(?:"[^"]*"|'[^']*'|\S+)/gi, "Authorization: ***");
-  text = text.replace(/([A-Za-z0-9_-]*(?:api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password|passwd|authorization|cookie|credential)[A-Za-z0-9_-]*)\s*[:=]\s*(?:"[^"]*"|'[^']*'|\S+)/gi, "$1=***");
-  text = text.replace(/\bBearer\s+(?:"[^"]*"|'[^']*'|\S+)/gi, "Bearer ***");
-  text = text.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
-  if (text === "") return null;
-  return text.length > 300 ? `${text.slice(0, 299)}…` : text;
+  if (typeof reason !== "string" || reason.trim() === "") return null;
+  return OUTCOME_REASON_DESCRIPTIONS[reasonCodeFor(maskKnownSecrets(reason))];
 }
 
 /**
@@ -199,6 +222,7 @@ function validateQueueShape(queue, shiftId, file) {
       if (!isValidTimestamp(outcome.at)) throw corrupt(`finalized item ${item.workId} outcome has missing or invalid timestamp`);
       if (Date.parse(outcome.at) < Date.parse(item.claimedAt)) throw corrupt(`finalized item ${item.workId} outcome predates claim`);
       if (outcome.reason !== null && outcome.reason !== undefined && typeof outcome.reason !== "string") throw corrupt(`finalized item ${item.workId} outcome reason must be a string or null`);
+      if (outcome.reasonCode !== undefined && !Object.hasOwn(OUTCOME_REASON_DESCRIPTIONS, outcome.reasonCode)) throw corrupt(`finalized item ${item.workId} outcome has non-allowlisted reasonCode ${JSON.stringify(outcome.reasonCode)}`);
     }
   }
   if (inProgressCount > 1) {
@@ -498,7 +522,7 @@ export function completeWork({ stateDir, shiftId, sourceSha, runnerRevision, wor
     }
     const ts = now();
     item.status = outcome;
-    item.outcome = { status: outcome, reason: sanitizeReason(reason), at: ts };
+    item.outcome = { status: outcome, reasonCode: reasonCodeFor(maskKnownSecrets(String(reason ?? ""))), reason: sanitizeReason(reason), at: ts };
     item.updatedAt = ts;
     queue.updatedAt = ts;
     persistQueue(stateDir, queue);

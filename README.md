@@ -201,8 +201,8 @@ are capped at `INCOMPLETE` while still showing their recorded decision.
 ### Overnight work queue (Milestone E1)
 
 `src/shift/queue.js` provides deterministic, duplicate-free work
-selection for a future overnight scheduler — the scheduler loop itself
-is a later milestone and is not yet implemented. A shift pins one
+selection for the overnight scheduler (`src/shift/scheduler.js`,
+Milestone E2). A shift pins one
 source commit and runner revision; eligible survivors (`src/gate.js`
 only, status `Survived`) enter `.state/shifts/<shiftId>/queue.json`
 in the existing ranking order, deduplicated, each identified by
@@ -225,10 +225,70 @@ to process exactly one requested mutation at the pinned revisions
 across the whole fresh report, never silently falling back);
 untargeted `once` behavior is unchanged.
 
-Limitations: no scheduler, overnight loop, or shift CLI yet; the queue
-holds one in-progress item at a time by design; items are snapshotted
-at queue creation from the pinned source (new survivors found later
-need a new shift).
+Limitations: the queue holds one in-progress item at a time by design;
+items are snapshotted at queue creation from the pinned source (new
+survivors found later need a new shift).
+
+### Overnight scheduler (Milestone E2)
+
+`src/shift/scheduler.js` runs a real, persistent, unattended shift:
+initialization verifies a clean tree, pins local `main`/runner `HEAD`,
+verifies GitHub/SonarQube for that revision, prepares an isolated
+snapshot, runs the baseline suite and a genuine Stryker scan, and
+initializes the E1 queue from the result. Cycles then run on the
+original wall-clock timeline (first cycle immediately, subsequent
+cycles at `start + k*interval`; overruns skip missed slots instead of
+bursting catch-up jobs, and an active child always finishes safely).
+Each cycle refreshes Sonar evidence, re-verifies the pins, claims the
+next distinct survivor, persists the claim, and invokes the existing
+`runOnce` with a `targetWork` pin contract; the child's actual
+terminal decision finalizes the item as `proved`/`held`. After the
+queue is exhausted (or execution limits are reached) cycles perform
+genuine monitoring instead: source/Sonar refresh with change
+detection and combined re-verification of previously proved witness
+tests in fresh snapshots. Nothing is ever applied, committed, or
+pushed automatically.
+
+Run it directly with Node (PowerShell `npm` argument forwarding is
+unreliable):
+
+```powershell
+# Rehearsal (30 minutes, cycle every 10 minutes)
+node src/cli.js shift --id rehearsal-01 --minutes 30 --interval-minutes 10
+# Overnight shift (7 hours, cycle every 30 minutes)
+node src/cli.js shift --id night-01 --hours 7 --interval-minutes 30
+# Resume an interrupted shift (original timeline preserved)
+node src/cli.js shift-resume --id night-01
+# Read-only status (never starts work or takes the scheduler lock)
+node src/cli.js shift-status --id night-01
+```
+
+Equivalent npm scripts: `npm run shift -- --id night-01 --hours 7`,
+`npm run shift:resume`, `npm run shift:status`.
+
+Persistence lives under `.state/shifts/<shiftId>/` (`shift.json`
+validated/atomic state, `queue.json` E1 queue, append-only
+`events.jsonl` history with sequence numbers and real UTC timestamps).
+A dedicated scheduler ownership lock (`shift-<shiftId>-scheduler`)
+prevents two drivers for one shift, distinct from the queue and child
+run locks. Recovery: `shift-resume` reconciles the interrupted child
+first — `no-child` starts the same stable child, `resumable`/
+`finished` go through `resumeOnce` (receipt reuse, no duplicate
+Tirion work), `incomplete`/`corrupt` are held explicitly and never
+blindly relaunched. Resuming never restarts the countdown; downtime
+and interruptions are recorded honestly and do not count toward any
+uninterrupted-execution requirement. Execution limits (persisted
+across restarts): at most 3 proved witnesses and 6 actual Tirion
+authoring attempts per shift; at the limit the scheduler continues
+genuine monitoring without further paid authoring.
+
+Limitations: one active child/cycle at a time; queue contents are
+snapshotted at initialization from the pinned source; advanced
+budget/provider-failure policy and the consolidated public shift
+report/export are later milestones (E3/E4). The offline tests use
+injected fake clocks and scripted providers in temporary
+directories — they never produce submission evidence and never
+represent an actual unattended run.
 
 ## Setup
 
@@ -312,6 +372,8 @@ src/tirion/worker.js   headless Tirion via CommandSubagentRunner (recipe 52)
 src/mutation/parse.js  Stryker JSON parser (survivors separated from holds)
 src/mutation/rank.js   deterministic survivor ranking by mutator severity
 src/shift/queue.js     durable deterministic overnight work queue (E1; scheduling is a future milestone)
+src/shift/state.js     persistent shift state + append-only event log (E2)
+src/shift/scheduler.js overnight scheduler loop, monitoring, and recovery (E2)
 stryker.conf.json      mutation config (src/gate.js only, command runner)
 sonar-project.properties  SonarQube Cloud sources/tests/LCOV/exclusions
 .github/workflows/ci.yml  test + coverage + Sonar scan (token scoped to scan step)
