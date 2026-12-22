@@ -7,7 +7,8 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { EchoModelProvider, ProviderRegistry } from "@future-agi/omega-core";
 import { main, parseShiftArgs } from "../src/cli.js";
-import { runOnce } from "../src/once.js";
+import { resumeOnce, runOnce } from "../src/once.js";
+import { parseMutationReport } from "../src/mutation/parse.js";
 import { acquireRunLock } from "../src/omega/run-lock.js";
 import {
   createAndRunShift,
@@ -15,7 +16,7 @@ import {
   resumeShift,
 } from "../src/shift/scheduler.js";
 import { loadShiftState, readShiftEvents, shiftEventsPath, shiftStatePath } from "../src/shift/state.js";
-import { OUTCOME_REASON_DESCRIPTIONS } from "../src/shift/queue.js";
+import { loadShiftQueue, OUTCOME_REASON_DESCRIPTIONS } from "../src/shift/queue.js";
 
 // Offline scheduler tests: real git fixture repos, fake clocks/services,
 // real runOnce/resumeOnce child orchestration with scripted providers.
@@ -104,12 +105,25 @@ function makeServices({ clock, survivors = [survivorA, survivorB], gate = "OK", 
       const witnesses = existsSync(testDir) ? readdirSync(testDir).filter((n) => n.startsWith("witness-")) : [];
       return 1 + witnesses.length;
     },
-    scanSnapshot: (dir) => {
+    scanSnapshot: (dir, destination) => {
       counters.scan += 1;
       const testDir = join(dir, "test");
       const after = existsSync(testDir) && readdirSync(testDir).some((n) => n.startsWith("witness-"));
-      const mutations = survivors.map((s) => ({ ...s, status: after ? "Killed" : "Survived" }));
-      return { counts: { total: mutations.length }, survivors: after ? [] : survivors, mutations };
+      const raw = {
+        files: {
+          "src/gate.js": {
+            language: "javascript",
+            source: SOURCE,
+            mutants: survivors.map((s, i) => ({
+              id: String(i), mutatorName: s.mutator, replacement: s.replacement,
+              status: after ? "Killed" : "Survived",
+              location: { start: s.startPos, end: s.endPos },
+            })),
+          },
+        },
+      };
+      writeFileSync(destination, JSON.stringify(raw));
+      return parseMutationReport(raw);
     },
     worker: async ({ scratchDir, task }) => {
       counters.worker += 1;
@@ -492,4 +506,454 @@ test("CLI main drives shift, status, resume, and rejects invalid invocations", a
   assert.equal(await main(["shift", "--id", "cli-bad", "--hours", "7", "--minutes", "30"], { cwd: root, log, errorLog: log }), 2);
   assert.equal(await main(["shift-status", "--id", "../evil"], { cwd: root, log, errorLog: log }), 2);
   assert.ok(existsSync(join(stateDir, "shifts", "cli-night", "shift.json")));
+});
+
+// --- E2.1 regressions ---
+
+test("E2.1 authoring budget is enforced per invocation: the seventh attempt is refused", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock });
+  let sleeps = 0;
+  const flakySleep = async (ms) => {
+    sleeps += 1;
+    if (sleeps === 1) throw new Error("simulated process kill");
+    clock.t += ms;
+  };
+  await assert.rejects(createAndRunShift({
+    stateDir, root, shiftId: "night-budget",
+    durationMs: 30 * 60000, intervalMs: 10 * 60000,
+    services: { ...services, sleep: flakySleep },
+  }), /simulated process kill/);
+  // Seed the durable budget to five consumed attempts, then resume with
+  // an invalid-first worker: attempt 6 may run, attempt 7 must not.
+  const statePath = shiftStatePath(stateDir, "night-budget");
+  const seeded = JSON.parse(readFileSync(statePath, "utf8"));
+  seeded.counters.tirionAttempts = 5;
+  writeFileSync(statePath, `${JSON.stringify(seeded, null, 2)}\n`);
+  let workerCalls = 0;
+  services.worker = async ({ scratchDir, task }) => {
+    workerCalls += 1;
+    const name = /witness-\d+-\d+\.test\.js/.exec(task)?.[0] ?? "witness-1-52.test.js";
+    writeFileSync(join(scratchDir, "test", name), workerCalls === 1 ? "// invalid" : WITNESS);
+    return { status: "succeeded", tirionOutcome: "completed", exitCode: 0 };
+  };
+  await resumeShift({ stateDir, root, shiftId: "night-budget", services });
+  assert.equal(workerCalls, 1, "only the sixth invocation ran; the seventh was refused before invoking Tirion");
+  const persisted = loadShiftState({ stateDir, shiftId: "night-budget" });
+  assert.equal(persisted.counters.tirionAttempts, 6);
+  const queue = loadShiftQueue({ stateDir, shiftId: "night-budget", sourceSha: persisted.sourceSha, runnerRevision: persisted.runnerRevision });
+  assert.equal(queue.items.find((i) => i.fingerprint === fingerprintB).status, "held");
+});
+
+test("E2.1 failed child exit with a misleading PROVED decision never finalizes proved", async (t) => {
+  const { root, stateDir, head } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock, survivors: [survivorA] });
+  services.runChild = async (childRunId) => {
+    const dir = join(stateDir, childRunId);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "events.jsonl"), `${JSON.stringify({ ts: clock.now(), runId: "some-other-run", sha: head, action: "decision", status: "PROVED", reason: "fake" })}\n`);
+    return 1;
+  };
+  const state = await createAndRunShift({
+    stateDir, root, shiftId: "night-fakeexit",
+    durationMs: 10 * 60000, intervalMs: 10 * 60000, services,
+  });
+  assert.equal(state.counters.proved, 0);
+  const queue = loadShiftQueue({ stateDir, shiftId: "night-fakeexit", sourceSha: state.sourceSha, runnerRevision: state.runnerRevision });
+  assert.equal(queue.items[0].status, "held");
+});
+
+test("E2.1 a decision belonging to another run ID is never accepted as proved", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock, survivors: [survivorA] });
+  services.runChild = async (childRunId, childRoot, overrides) => {
+    const code = await runOnce(childRunId, childRoot, overrides);
+    const eventsFile = join(stateDir, childRunId, "events.jsonl");
+    const rewritten = readFileSync(eventsFile, "utf8").split("\n")
+      .map((l) => (l.trim() ? JSON.stringify({ ...JSON.parse(l), runId: "other-run" }) : l)).join("\n");
+    writeFileSync(eventsFile, rewritten);
+    return code;
+  };
+  const state = await createAndRunShift({
+    stateDir, root, shiftId: "night-wrongrun",
+    durationMs: 10 * 60000, intervalMs: 10 * 60000, services,
+  });
+  assert.equal(state.counters.proved, 0);
+  const queue = loadShiftQueue({ stateDir, shiftId: "night-wrongrun", sourceSha: state.sourceSha, runnerRevision: state.runnerRevision });
+  assert.equal(queue.items[0].status, "held");
+});
+
+test("E2.1 a tampered witness receipt digest cannot finalize as proved", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock, survivors: [survivorA] });
+  services.runChild = async (childRunId, childRoot, overrides) => {
+    const code = await runOnce(childRunId, childRoot, overrides);
+    const witnessFile = join(stateDir, childRunId, "witness-attempt-1.test.js");
+    writeFileSync(witnessFile, `${readFileSync(witnessFile, "utf8")}// tampered\n`);
+    return code;
+  };
+  const state = await createAndRunShift({
+    stateDir, root, shiftId: "night-digest",
+    durationMs: 10 * 60000, intervalMs: 10 * 60000, services,
+  });
+  assert.equal(state.counters.proved, 0);
+  const queue = loadShiftQueue({ stateDir, shiftId: "night-digest", sourceSha: state.sourceSha, runnerRevision: state.runnerRevision });
+  assert.equal(queue.items[0].status, "held");
+});
+
+test("E2.1 failed combined verification propagates: degraded completion, frozen last-success", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock, survivors: [survivorA] });
+  let tampered = false;
+  const baseSleep = services.sleep;
+  services.sleep = async (ms) => {
+    if (!tampered) {
+      tampered = true;
+      const queue = JSON.parse(readFileSync(join(stateDir, "shifts", "night-verifyfail", "queue.json"), "utf8"));
+      const childId = queue.items[0].childRunId;
+      const witnessFile = join(stateDir, childId, "witness-attempt-1.test.js");
+      writeFileSync(witnessFile, `${readFileSync(witnessFile, "utf8")}// tampered after prove\n`);
+    }
+    return baseSleep(ms);
+  };
+  const state = await createAndRunShift({
+    stateDir, root, shiftId: "night-verifyfail",
+    durationMs: 30 * 60000, intervalMs: 10 * 60000, services,
+  });
+  assert.equal(state.status, "completed-degraded");
+  assert.equal(state.counters.successfulCycles, 1);
+  assert.ok(state.counters.failedCycles >= 1);
+  assert.equal(state.lastSuccessfulActivityAt, state.startedAt, "failed cycles never update lastSuccessfulActivityAt");
+  assert.ok(state.counters.consecutiveFailures >= 1, "failed cycles never reset consecutiveFailures");
+  const events = readShiftEvents(stateDir, "night-verifyfail");
+  assert.ok(events.some((e) => e.action === "verification-completed" && e.result === "failed"));
+});
+
+test("E2.1 a shift with zero successful cycles cannot complete successfully", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock });
+  let sonarCalls = 0;
+  const okSonar = services.readSonar;
+  services.readSonar = async (sha) => {
+    sonarCalls += 1;
+    if (sonarCalls === 1) return okSonar(sha);
+    throw new Error("Sonar unavailable");
+  };
+  const state = await createAndRunShift({
+    stateDir, root, shiftId: "night-allfail",
+    durationMs: 20 * 60000, intervalMs: 10 * 60000, services,
+  });
+  assert.equal(state.status, "failed");
+  assert.equal(state.counters.successfulCycles, 0);
+  assert.equal(state.lastSuccessfulActivityAt, null);
+});
+
+test("E2.1 failed final health check persists degraded terminal status", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock });
+  const okSonar = services.readSonar;
+  services.readSonar = async (sha) => {
+    if (clock.t >= T0 + 30 * 60000) throw new Error("Sonar down at final health check");
+    return okSonar(sha);
+  };
+  const state = await createAndRunShift({
+    stateDir, root, shiftId: "night-health",
+    durationMs: 30 * 60000, intervalMs: 10 * 60000, services,
+  });
+  assert.equal(state.status, "completed-degraded");
+  assert.equal(state.finalHealth.result, "failed");
+  assert.equal(state.lastError.code, "gate_failed");
+});
+
+test("E2.1 unresolved claimed child at the deadline is reconciled without new paid work", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services, counters } = makeServices({ clock, survivors: [survivorA] });
+  services.runChild = async () => { throw new Error("simulated crash before child startup persisted"); };
+  const state = await createAndRunShift({
+    stateDir, root, shiftId: "night-deadline",
+    durationMs: 10 * 60000, intervalMs: 10 * 60000, services,
+  });
+  assert.equal(counters.worker, 0);
+  const queue = loadShiftQueue({ stateDir, shiftId: "night-deadline", sourceSha: state.sourceSha, runnerRevision: state.runnerRevision });
+  assert.equal(queue.items[0].status, "held", "unstarted claim held at deadline, never launched past the end");
+  assert.equal(queue.items.some((i) => i.status === "in_progress"), false);
+  assert.equal(state.status, "failed", "zero successful cycles cannot complete successfully");
+});
+
+test("E2.1 a missing previously initialized queue is a recovery-required failure, never recreated", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock });
+  let sleeps = 0;
+  const flakySleep = async (ms) => {
+    sleeps += 1;
+    if (sleeps === 1) throw new Error("simulated process kill");
+    clock.t += ms;
+  };
+  await assert.rejects(createAndRunShift({
+    stateDir, root, shiftId: "night-lostqueue",
+    durationMs: 30 * 60000, intervalMs: 10 * 60000,
+    services: { ...services, sleep: flakySleep },
+  }), /simulated process kill/);
+  const queuePath = join(stateDir, "shifts", "night-lostqueue", "queue.json");
+  rmSync(queuePath);
+  const resumed = await resumeShift({ stateDir, root, shiftId: "night-lostqueue", services });
+  assert.equal(resumed.state.status, "failed");
+  assert.equal(resumed.state.lastError.code, "recovery_required");
+  assert.equal(existsSync(queuePath), false, "lost queue was never silently recreated");
+});
+
+test("E2.1 stale activeChildRunId from a finalized child is cleared on resume", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock });
+  let sleeps = 0;
+  const flakySleep = async (ms) => {
+    sleeps += 1;
+    if (sleeps === 1) throw new Error("simulated process kill");
+    clock.t += ms;
+  };
+  await assert.rejects(createAndRunShift({
+    stateDir, root, shiftId: "night-stale",
+    durationMs: 20 * 60000, intervalMs: 10 * 60000,
+    services: { ...services, sleep: flakySleep },
+  }), /simulated process kill/);
+  const statePath = shiftStatePath(stateDir, "night-stale");
+  const queue = JSON.parse(readFileSync(join(stateDir, "shifts", "night-stale", "queue.json"), "utf8"));
+  const provedChild = queue.items.find((i) => i.status === "proved").childRunId;
+  const seeded = JSON.parse(readFileSync(statePath, "utf8"));
+  seeded.activeChildRunId = provedChild;
+  writeFileSync(statePath, `${JSON.stringify(seeded, null, 2)}\n`);
+  const resumed = await resumeShift({ stateDir, root, shiftId: "night-stale", services });
+  assert.equal(resumed.state.status, "completed");
+  assert.equal(resumed.state.activeChildRunId, null, "stale active child cleared from durable queue evidence");
+});
+
+test("E2.1 a five-minute shift with a thirty-minute interval ends at five minutes", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock, survivors: [survivorA] });
+  const state = await createAndRunShift({
+    stateDir, root, shiftId: "night-short",
+    durationMs: 5 * 60000, intervalMs: 30 * 60000, services,
+  });
+  assert.equal(state.status, "completed");
+  assert.equal(state.counters.cyclesCompleted, 1);
+  assert.equal(Date.parse(state.completedAt) - Date.parse(state.startedAt), 5 * 60000);
+});
+
+test("E2.1 graceful interruption during sleep stops promptly and stays resumable", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock });
+  const startedReal = Date.now();
+  const pending = createAndRunShift({
+    stateDir, root, shiftId: "night-sigint",
+    durationMs: 60 * 60000, intervalMs: 30 * 60000,
+    services: { ...services, sleep: undefined },
+  });
+  // Emit repeatedly: the handler is registered only after initialization,
+  // so early signals must not be lost.
+  const signalTimer = setInterval(() => process.emit("SIGINT"), 200);
+  let state;
+  try {
+    state = await pending;
+  } finally {
+    clearInterval(signalTimer);
+  }
+  assert.equal(state.status, "running", "graceful stop leaves the shift resumable, not completed");
+  assert.ok(Date.now() - startedReal < 20000, "interruption during sleep was prompt");
+  const events = readShiftEvents(stateDir, "night-sigint");
+  assert.ok(events.some((e) => e.action === "shift-interrupted"));
+});
+
+test("E2.1 changed Sonar findings with unchanged gate/coverage report as changed", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock, survivors: [survivorA] });
+  let sonarCalls = 0;
+  const okSonar = services.readSonar;
+  services.readSonar = async (sha) => {
+    const result = await okSonar(sha);
+    sonarCalls += 1;
+    return { ...result, issues: [{ rule: "r1", component: "src/gate.js", line: sonarCalls <= 3 ? 1 : 9 }] };
+  };
+  await createAndRunShift({
+    stateDir, root, shiftId: "night-findings",
+    durationMs: 30 * 60000, intervalMs: 10 * 60000, services,
+  });
+  const events = readShiftEvents(stateDir, "night-findings");
+  assert.ok(events.some((e) => e.action === "monitoring-completed" && e.result === "changed"), "findings-only change is not reported as no-change");
+});
+
+test("E2.1 elapsed time freezes at completedAt for terminal shifts", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock });
+  const state = await createAndRunShift({
+    stateDir, root, shiftId: "night-frozen",
+    durationMs: 10 * 60000, intervalMs: 10 * 60000, services,
+  });
+  assert.equal(state.status, "completed");
+  const aDayLater = () => new Date(Date.parse(state.completedAt) + 24 * 3600000).toISOString();
+  const { lines } = getShiftStatus({ stateDir, shiftId: "night-frozen", now: aDayLater });
+  assert.ok(lines.some((l) => l.includes("elapsed: 10m")), lines.join(" | "));
+  assert.ok(lines.some((l) => l.includes("remaining: 0m")));
+});
+
+test("E2.1 repeated terminal resume appends no events and changes no evidence", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services, counters } = makeServices({ clock });
+  await createAndRunShift({
+    stateDir, root, shiftId: "night-idem2",
+    durationMs: 10 * 60000, intervalMs: 10 * 60000, services,
+  });
+  const statePath = shiftStatePath(stateDir, "night-idem2");
+  const eventsPath = shiftEventsPath(stateDir, "night-idem2");
+  const before = readFileSync(statePath, "utf8") + readFileSync(eventsPath, "utf8");
+  const workerBefore = counters.worker;
+  const first = await resumeShift({ stateDir, root, shiftId: "night-idem2", services });
+  const second = await resumeShift({ stateDir, root, shiftId: "night-idem2", services });
+  assert.equal(first.outcome, "already-completed");
+  assert.equal(second.outcome, "already-completed");
+  assert.equal(readFileSync(statePath, "utf8") + readFileSync(eventsPath, "utf8"), before, "terminal evidence byte-for-byte unchanged");
+  assert.equal(counters.worker, workerBefore);
+});
+
+test("E2.2 monitoring verifies only the successfulAttempt witness, never a rejected attempt", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock, survivors: [survivorA] });
+  const witnessAttempt1 = WITNESS
+    .replace("fixture allows the request", "attempt one replay failure")
+    .replace('{"allowed":true,"reason":"ok"}', '{"allowed":false,"reason":"ok"}');
+  const witnessAttempt2 = WITNESS.replace("fixture allows the request", "attempt two verified witness");
+  let workerCalls = 0;
+  services.worker = async ({ scratchDir, task }) => {
+    workerCalls += 1;
+    const name = /witness-\d+-\d+\.test\.js/.exec(task)?.[0] ?? `witness-1-${COLUMN}.test.js`;
+    writeFileSync(join(scratchDir, "test", name), workerCalls === 1 ? witnessAttempt1 : witnessAttempt2);
+    return { status: "succeeded", tirionOutcome: "completed", exitCode: 0 };
+  };
+  const monitoredContents = [];
+  const witnessRelative = join("test", `witness-1-${COLUMN}.test.js`);
+  services.cleanSuite = (dir) => {
+    const witnessPath = join(dir, witnessRelative);
+    if (existsSync(witnessPath)) monitoredContents.push(readFileSync(witnessPath, "utf8"));
+    return existsSync(witnessPath) ? 2 : 1;
+  };
+  const state = await createAndRunShift({
+    stateDir, root, shiftId: "night-attempt2",
+    durationMs: 20 * 60000, intervalMs: 10 * 60000, services,
+  });
+  assert.equal(state.status, "completed");
+  assert.equal(state.counters.proved, 1);
+  assert.equal(workerCalls, 2);
+  const monitored = monitoredContents.join("\n");
+  assert.ok(monitored.includes("attempt two verified witness"), "monitoring used attempt 2");
+  assert.ok(!monitored.includes("attempt one replay failure"), "rejected attempt 1 was never used for monitoring");
+  const events = readShiftEvents(stateDir, "night-attempt2");
+  assert.ok(events.some((e) => e.action === "verification-completed" && e.result === "passed"));
+});
+
+test("E2.2 deadline reconciliation makes zero model and worker calls for a pre-Scout checkpoint", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services, counters } = makeServices({ clock, survivors: [survivorA] });
+  let modelCalls = 0;
+  let resumeCalls = 0;
+  let childResult = null;
+  const progressDir = mkdtempSync(join(tmpdir(), "nw-e22-progress-"));
+  t.after(() => rmSync(progressDir, { recursive: true, force: true, maxRetries: 3 }));
+  const progress = join(progressDir, "progress.log");
+  const countingProvider = new EchoModelProvider();
+  countingProvider.generate = async (request) => {
+    modelCalls += 1;
+    return { content: request?.agent?.id === "scout" ? "BEHAVIOR: fixture allows requests" : "VERDICT: ACCEPT\nREASON: The boolean changes." };
+  };
+  services.providerRegistry = new ProviderRegistry().register(countingProvider);
+  services.resumeChild = async (...args) => {
+    resumeCalls += 1;
+    return resumeOnce(...args);
+  };
+  services.runChild = async (childRunId, childRoot, overrides) => {
+    childResult = spawnSync(process.execPath, [
+      CHILD, "interrupt-before-scout-targeted", childRoot, childRunId, progress,
+      overrides.targetWork.sourceSha, overrides.targetWork.runnerRevision, overrides.targetWork.fingerprint,
+    ], { encoding: "utf8", timeout: 60000 });
+    throw new Error("simulated scheduler crash after pre-Scout child interruption");
+  };
+  const state = await createAndRunShift({
+    stateDir, root, shiftId: "night-deadline-prescout",
+    durationMs: 10 * 60000, intervalMs: 10 * 60000, services,
+  });
+  assert.ok(childResult.signal === "SIGKILL" || (childResult.signal === null && childResult.status === 1),
+    `pre-Scout child should terminate abruptly, got status=${childResult.status} signal=${childResult.signal}`);
+  const progressLines = readFileSync(progress, "utf8").trim().split("\n").filter(Boolean);
+  assert.equal(progressLines.filter((l) => l === "provider:scout").length, 1, "genuine child was interrupted during its first Scout call");
+  assert.equal(resumeCalls, 0, "deadline reconciliation did not resume execution");
+  assert.equal(modelCalls, 0, "deadline reconciliation made zero model calls");
+  assert.equal(counters.worker, 0, "deadline reconciliation made zero Tirion invocations");
+  const queue = loadShiftQueue({ stateDir, shiftId: "night-deadline-prescout", sourceSha: state.sourceSha, runnerRevision: state.runnerRevision });
+  assert.equal(queue.items[0].status, "held");
+  assert.equal(queue.items.some((i) => i.status === "in_progress"), false);
+  assert.equal(state.status, "failed", "zero successful cycles cannot complete successfully");
+});
+
+test("E2.2 missing terminal events are recovered exactly once with original timestamps", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock, survivors: [survivorA] });
+  const completed = await createAndRunShift({
+    stateDir, root, shiftId: "night-terminal-event",
+    durationMs: 10 * 60000, intervalMs: 10 * 60000, services,
+  });
+  assert.equal(completed.status, "completed");
+  const statePath = shiftStatePath(stateDir, "night-terminal-event");
+  const eventsPath = shiftEventsPath(stateDir, "night-terminal-event");
+  const withoutTerminal = readFileSync(eventsPath, "utf8").trim().split("\n")
+    .filter((line) => JSON.parse(line).action !== "shift-completed");
+  writeFileSync(eventsPath, `${withoutTerminal.join("\n")}\n`);
+  const stateBefore = readFileSync(statePath, "utf8");
+  const first = await resumeShift({ stateDir, root, shiftId: "night-terminal-event", services });
+  assert.equal(first.outcome, "already-completed");
+  assert.equal(readFileSync(statePath, "utf8"), stateBefore, "terminal state and completedAt are unchanged");
+  const recoveredEvents = readShiftEvents(stateDir, "night-terminal-event");
+  const terminalEvents = recoveredEvents.filter((e) => e.action === "shift-completed");
+  assert.equal(terminalEvents.length, 1, "missing terminal event recovered exactly once");
+  assert.equal(terminalEvents[0].result, "completed");
+  assert.equal(terminalEvents[0].ts, completed.completedAt, "original completion timestamp preserved");
+  const recoveredBytes = readFileSync(statePath, "utf8") + readFileSync(eventsPath, "utf8");
+  const second = await resumeShift({ stateDir, root, shiftId: "night-terminal-event", services });
+  assert.equal(second.outcome, "already-completed");
+  assert.equal(readFileSync(statePath, "utf8") + readFileSync(eventsPath, "utf8"), recoveredBytes, "second terminal resume changes no evidence");
+  assert.equal(readShiftEvents(stateDir, "night-terminal-event").filter((e) => e.action === "shift-completed").length, 1);
+
+  const failedClock = new FakeClock();
+  const failedServices = makeServices({ clock: failedClock, gate: "ERROR" }).services;
+  const failed = await createAndRunShift({
+    stateDir, root, shiftId: "night-terminal-failed",
+    durationMs: 10 * 60000, intervalMs: 10 * 60000, services: failedServices,
+  });
+  assert.equal(failed.status, "failed");
+  const failedEventsPath = shiftEventsPath(stateDir, "night-terminal-failed");
+  const failedWithoutTerminal = readFileSync(failedEventsPath, "utf8").trim().split("\n")
+    .filter((line) => JSON.parse(line).action !== "shift-failed");
+  writeFileSync(failedEventsPath, `${failedWithoutTerminal.join("\n")}\n`);
+  const failedResume = await resumeShift({ stateDir, root, shiftId: "night-terminal-failed", services: failedServices });
+  assert.equal(failedResume.outcome, "already-failed");
+  const failedTerminal = readShiftEvents(stateDir, "night-terminal-failed")
+    .filter((e) => e.action === "shift-failed");
+  assert.equal(failedTerminal.length, 1);
+  assert.equal(failedTerminal[0].result, "gate-failed");
+  assert.equal(failedTerminal[0].ts, failed.completedAt);
 });

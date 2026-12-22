@@ -12,7 +12,7 @@ import { assertSafeShiftId, shiftDir } from "./queue.js";
  */
 
 export const SHIFT_SCHEMA_VERSION = 1;
-export const SHIFT_STATUSES = new Set(["running", "completed", "failed"]);
+export const SHIFT_STATUSES = new Set(["running", "completed", "completed-degraded", "failed"]);
 export const MAX_PROVED_PER_SHIFT = 3;
 export const MAX_TIRION_ATTEMPTS_PER_SHIFT = 6;
 
@@ -56,10 +56,15 @@ export function createShiftState({ shiftId, sourceSha, runnerRevision, startedAt
       sonarVerified: false,
       snapshotPrepared: false,
       baselineScanned: false,
+      queueInitialized: false,
     },
     baselinePasses: null,
+    runnerPid: process.pid,
+    finalHealth: null,
     counters: {
       cyclesCompleted: 0,
+      successfulCycles: 0,
+      failedCycles: 0,
       proved: 0,
       held: 0,
       tirionAttempts: 0,
@@ -100,22 +105,31 @@ export function validateShiftState(state, shiftId, file) {
   if (state.status === "running" && state.completedAt !== null) throw corrupt("running shift carries completedAt");
   const init = state.initialization;
   if (!init || typeof init !== "object" || Array.isArray(init)) throw corrupt("missing initialization");
-  for (const step of ["sourceVerified", "sonarVerified", "snapshotPrepared", "baselineScanned"]) {
+  for (const step of ["sourceVerified", "sonarVerified", "snapshotPrepared", "baselineScanned", "queueInitialized"]) {
     if (typeof init[step] !== "boolean") throw corrupt(`initialization.${step} must be a boolean`);
   }
   if (state.baselinePasses !== null && !isNonNegativeInt(state.baselinePasses)) throw corrupt("baselinePasses must be null or a non-negative integer");
   const counters = state.counters;
   if (!counters || typeof counters !== "object" || Array.isArray(counters)) throw corrupt("missing counters");
-  for (const field of ["cyclesCompleted", "proved", "held", "tirionAttempts", "recoveries", "interruptions", "consecutiveFailures"]) {
+  for (const field of ["cyclesCompleted", "successfulCycles", "failedCycles", "proved", "held", "tirionAttempts", "recoveries", "interruptions", "consecutiveFailures"]) {
     if (!isNonNegativeInt(counters[field])) throw corrupt(`counters.${field} must be a non-negative integer`);
   }
   if (!Array.isArray(state.countedChildRunIds) || state.countedChildRunIds.some((id) => typeof id !== "string")) {
     throw corrupt("countedChildRunIds must be an array of strings");
   }
+  if (state.runnerPid !== null && state.runnerPid !== undefined && (!Number.isInteger(state.runnerPid) || state.runnerPid <= 0)) throw corrupt("invalid runnerPid");
+  if (state.finalHealth !== null && state.finalHealth !== undefined) {
+    const fh = state.finalHealth;
+    if (!fh || typeof fh !== "object" || !["passed", "failed"].includes(fh.result) || !isValidTimestamp(fh.at)) throw corrupt("invalid finalHealth");
+  }
   if (state.lastSonar !== null) {
     const ls = state.lastSonar;
     if (!ls || typeof ls !== "object" || typeof ls.gate !== "string" || !isValidTimestamp(ls.at)
-      || (ls.coverage !== null && ls.coverage !== undefined && !Number.isFinite(ls.coverage))) {
+      || (ls.coverage !== null && ls.coverage !== undefined && !Number.isFinite(ls.coverage))
+      || (ls.complexity !== null && ls.complexity !== undefined && !Number.isFinite(ls.complexity))
+      || (ls.uncoveredConditions !== null && ls.uncoveredConditions !== undefined && !Number.isFinite(ls.uncoveredConditions))
+      || (ls.analysisId !== null && ls.analysisId !== undefined && typeof ls.analysisId !== "string")
+      || (ls.findingsHash !== null && ls.findingsHash !== undefined && typeof ls.findingsHash !== "string")) {
       throw corrupt("invalid lastSonar");
     }
   }
@@ -208,17 +222,25 @@ export function readShiftEvents(stateDir, shiftId) {
 /** Human-readable status lines for `shift-status` (read-only). */
 export function formatShiftStatus(state, queueCounts, nowMs) {
   const startedMs = Date.parse(state.startedAt);
-  const elapsedMs = Math.max(0, nowMs - startedMs);
-  const remainingMs = Math.max(0, Date.parse(state.plannedEndAt) - nowMs);
+  // Terminal shifts freeze elapsed/remaining at completedAt, never the
+  // later wall clock.
+  const effectiveNowMs = state.completedAt ? Date.parse(state.completedAt) : nowMs;
+  const elapsedMs = Math.max(0, effectiveNowMs - startedMs);
+  const remainingMs = state.completedAt ? 0 : Math.max(0, Date.parse(state.plannedEndAt) - nowMs);
   const fmtMs = (ms) => {
     const totalMinutes = Math.floor(ms / 60000);
     const hours = Math.floor(totalMinutes / 60);
     const minutes = totalMinutes % 60;
     return hours > 0 ? `${hours}h ${minutes}m` : `${minutes}m`;
   };
+  const currentActivity = state.status === "failed" ? "failed"
+    : state.status !== "running" ? "completed"
+    : state.activeChildRunId ? `executing child ${state.activeChildRunId}`
+    : "waiting for next cycle";
   const lines = [
     `shift: ${state.shiftId}`,
     `status: ${state.status}`,
+    `runner pid: ${state.runnerPid ?? "Unavailable"}`,
     `source: ${state.sourceSha}`,
     `runner: ${state.runnerRevision}`,
     `gate: ${state.lastSonar ? `${state.lastSonar.gate} (coverage ${state.lastSonar.coverage ?? "Unavailable"}%)` : "Unavailable"}`,
@@ -226,13 +248,18 @@ export function formatShiftStatus(state, queueCounts, nowMs) {
     `planned completion: ${state.plannedEndAt}`,
     `elapsed: ${fmtMs(elapsedMs)}  remaining: ${fmtMs(remainingMs)}`,
     `cycles completed: ${state.counters.cyclesCompleted}  current cycle: ${state.currentCycle}`,
+    `successful cycles: ${state.counters.successfulCycles ?? 0}  failed cycles: ${state.counters.failedCycles ?? 0}`,
     `queue: proved ${state.counters.proved}  held ${state.counters.held}`
       + (queueCounts ? `  (pending ${queueCounts.pending}, in progress ${queueCounts.inProgress})` : ""),
-    `worker invocations (authoring attempts): ${state.counters.tirionAttempts}`,
+    `worker invocations (authoring attempts): ${state.counters.tirionAttempts} of ${MAX_TIRION_ATTEMPTS_PER_SHIFT} (remaining ${Math.max(0, MAX_TIRION_ATTEMPTS_PER_SHIFT - state.counters.tirionAttempts)})`,
     `recoveries: ${state.counters.recoveries}  interruptions: ${state.counters.interruptions}`,
     `active child: ${state.activeChildRunId ?? "none"}`,
+    `current activity: ${currentActivity}`,
     `next scheduled: ${state.nextCycleAt ?? "—"}`,
     `last activity: ${state.lastActivityAt}`,
+    `last successful activity: ${state.lastSuccessfulActivityAt ?? "none"}`,
+    `last failure: ${state.lastError ? `${state.lastError.code} at ${state.lastError.at}` : "none"}`,
+    `final health: ${state.finalHealth ? `${state.finalHealth.result} at ${state.finalHealth.at}` : "not run"}`,
   ];
   return lines;
 }

@@ -44,6 +44,14 @@ async function prove({ scratch, snapshot, dir, evidence, baselinePasses, record,
       attempt,
       filename,
       author: async () => {
+        // E2.1 hard budget hook: when the caller (shift scheduler)
+        // supplies reserveAuthoringAttempt, it is invoked — and durably
+        // persisted by the caller — immediately before every actual
+        // Tirion invocation, including revisions. Receipt reuse never
+        // reaches this callback, so reuse consumes no attempt.
+        if (typeof services.reserveAuthoringAttempt === "function" && !services.reserveAuthoringAttempt()) {
+          throw new Error("Shift authoring budget exhausted.");
+        }
         const workspace = join(scratch, "author-" + attempt);
         mkdirSync(workspace);
         return authorWitness({ dir: workspace, filename, evidence, ...handoff, feedback, worker: services.worker });

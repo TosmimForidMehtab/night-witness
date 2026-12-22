@@ -52,6 +52,11 @@ const provider = new EchoModelProvider();
 provider.generate = async (request) => {
   const agentId = request?.agent?.id;
   mark(`provider:${agentId}`);
+  if (mode === "interrupt-before-scout-targeted" && agentId === "scout") {
+    // Abrupt crash during the first Scout call: only the genuine input
+    // checkpoint has been persisted, before any Scout output exists.
+    process.kill(process.pid, "SIGKILL");
+  }
   const item = (scriptByAgent[agentId] ?? []).shift();
   if (!item) throw new Error(`unexpected provider call for agent ${JSON.stringify(agentId)}`);
   return { content: item.text };
@@ -98,6 +103,8 @@ if (mode === "interrupt") {
 } else if (mode === "interrupt-targeted") {
   // E1.1: same crash point, but the child runs under a targetWork
   // contract (pins + fingerprint passed by the parent test).
+  await runOnce(runId, root, { ...services, targetWork: { fingerprint, sourceSha, runnerRevision } });
+} else if (mode === "interrupt-before-scout-targeted") {
   await runOnce(runId, root, { ...services, targetWork: { fingerprint, sourceSha, runnerRevision } });
 } else {
   throw new Error(`unknown mode ${JSON.stringify(mode)}`);

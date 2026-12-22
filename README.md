@@ -242,8 +242,12 @@ bursting catch-up jobs, and an active child always finishes safely).
 Each cycle refreshes Sonar evidence, re-verifies the pins, claims the
 next distinct survivor, persists the claim, and invokes the existing
 `runOnce` with a `targetWork` pin contract; the child's actual
-terminal decision finalizes the item as `proved`/`held`. After the
-queue is exhausted (or execution limits are reached) cycles perform
+terminal decision finalizes the item as `proved`/`held` — but only
+after the scheduler independently re-verifies the child's exit code,
+run identity, pins, fingerprint, and the morning-report verifier's
+own `PROVED` ruling (completed receipt, patch, replay, clean runs,
+killed mutation); mismatched or failed evidence is always `held`.
+After the queue is exhausted (or execution limits are reached) cycles perform
 genuine monitoring instead: source/Sonar refresh with change
 detection and combined re-verification of previously proved witness
 tests in fresh snapshots. Nothing is ever applied, committed, or
@@ -275,12 +279,21 @@ run locks. Recovery: `shift-resume` reconciles the interrupted child
 first — `no-child` starts the same stable child, `resumable`/
 `finished` go through `resumeOnce` (receipt reuse, no duplicate
 Tirion work), `incomplete`/`corrupt` are held explicitly and never
-blindly relaunched. Resuming never restarts the countdown; downtime
-and interruptions are recorded honestly and do not count toward any
-uninterrupted-execution requirement. Execution limits (persisted
-across restarts): at most 3 proved witnesses and 6 actual Tirion
-authoring attempts per shift; at the limit the scheduler continues
-genuine monitoring without further paid authoring.
+blindly relaunched, and unresolved claimed work is reconciled at the
+deadline before any terminal status is recorded. Resuming never
+restarts the countdown; downtime and interruptions are recorded
+honestly and do not count toward any uninterrupted-execution
+requirement. Terminal statuses distinguish `completed`,
+`completed-degraded` (some cycles failed or the final health check
+failed), and `failed` (including a shift with zero successful
+cycles). Execution limits (persisted across restarts): at most 3
+proved witnesses and 6 actual Tirion authoring attempts per shift —
+the attempt budget is reserved durably immediately before every
+invocation so a shift can never exceed six, while receipt reuse
+consumes none; at the limit the scheduler continues genuine
+monitoring without further paid authoring. A previously initialized
+queue that disappears is a recovery-required failure, never silently
+recreated.
 
 Limitations: one active child/cycle at a time; queue contents are
 snapshotted at initialization from the pinned source; advanced
