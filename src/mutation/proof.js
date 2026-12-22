@@ -52,7 +52,10 @@ export function prepareSnapshot(root, dir, sha) {
 }
 
 export function cleanSuite(dir) {
-  const output = checked(dir, process.execPath, ["--test", "--test-reporter=tap"], "Clean suite").toString();
+  // The complete offline suite can exceed the default 180s scratch-command
+  // timeout on slow machines; allow 10 minutes for cleanSuite only. Other
+  // scratch commands (and Tirion's worker timeout) remain unchanged.
+  const output = checked(dir, process.execPath, ["--test", "--test-reporter=tap"], "Clean suite", { timeout: 600000 }).toString();
   const passed = Number(output.match(/^# pass (\d+)/m)?.[1]);
   if (!passed) throw new Error("No passing tests in the clean suite.");
   return passed;
