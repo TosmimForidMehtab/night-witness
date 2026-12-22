@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "runId": "recovery-01",
+  "recordedDecision": "PROVED",
+  "verifiedDecision": "PROVED",
+  "sourceSha": "68d86ba0a3431e06593aca22524d54da8274c531",
+  "runnerRevision": "68d86ba0a3431e06593aca22524d54da8274c531",
+  "startedAt": "2026-12-22T02:05:29.093Z",
+  "endedAt": "2026-12-22T02:19:06.457Z",
+  "elapsedMs": 817364,
+  "sonar": {
+    "gate": "OK",
+    "coverage": 100
+  },
+  "tests": {
+    "baselinePasses": 224,
+    "augmentedPasses": [
+      225,
+      225
+    ]
+  },
+  "mutation": {
+    "beforeScore": 0.95,
+    "afterScore": 0.975,
+    "improvementPp": 2.5,
+    "detectedBefore": 38,
+    "detectedAfter": 39,
+    "remainingSurvivors": 1,
+    "selected": {
+      "file": "src/gate.js",
+      "line": 17,
+      "column": 23,
+      "mutator": "BooleanLiteral",
+      "mutationId": "src/gate.js:17:23:BooleanLiteral"
+    }
+  },
+  "authoring": {
+    "attempts": 1,
+    "confirmedInvocations": 1,
+    "uncertainIntents": 0,
+    "reusedEvents": 1
+  },
+  "recovery": {
+    "attempts": 2,
+    "completedRecoveries": 2,
+    "checkpointPhases": [
+      "after_superstep",
+      "finished"
+    ],
+    "baselineReused": true
+  },
+  "events": {
+    "exported": 26,
+    "excluded": 0,
+    "malformed": 0,
+    "totalLines": 26
+  },
+  "limitations": [
+    {
+      "code": "private_artifacts_not_exported"
+    }
+  ]
+}
