@@ -229,7 +229,7 @@ Limitations: the queue holds one in-progress item at a time by design;
 items are snapshotted at queue creation from the pinned source (new
 survivors found later need a new shift).
 
-### Overnight scheduler (Milestone E2)
+### Overnight scheduler (Milestones E2–E3)
 
 `src/shift/scheduler.js` runs a real, persistent, unattended shift:
 initialization verifies a clean tree, pins local `main`/runner `HEAD`,
@@ -261,6 +261,8 @@ unreliable):
 node src/cli.js shift --id rehearsal-01 --minutes 30 --interval-minutes 10
 # Overnight shift (7 hours, cycle every 30 minutes)
 node src/cli.js shift --id night-01 --hours 7 --interval-minutes 30
+# Optional E3 budgets (defaults: 12 Omega requests; no monetary cap)
+node src/cli.js shift --id night-01 --hours 7 --max-omega-requests 12 --max-cost-usd 5
 # Resume an interrupted shift (original timeline preserved)
 node src/cli.js shift-resume --id night-01
 # Read-only status (never starts work or takes the scheduler lock)
@@ -287,18 +289,45 @@ requirement. Terminal statuses distinguish `completed`,
 `completed-degraded` (some cycles failed or the final health check
 failed), and `failed` (including a shift with zero successful
 cycles). Execution limits (persisted across restarts): at most 3
-proved witnesses and 6 actual Tirion authoring attempts per shift —
-the attempt budget is reserved durably immediately before every
-invocation so a shift can never exceed six, while receipt reuse
-consumes none; at the limit the scheduler continues genuine
-monitoring without further paid authoring. A previously initialized
-queue that disappears is a recovery-required failure, never silently
-recreated.
+proved witnesses, 6 actual Tirion authoring attempts, and by default
+12 Omega model requests per shift (`--max-omega-requests` at creation).
+Tirion attempts retain their 180-second invocation timeout. Both
+budgets are reserved durably immediately before every actual
+invocation — including provider retries and SDK physical attempts —
+so restarts cannot reset them; Tirion receipt reuse consumes no
+attempt and finished-checkpoint reuse consumes no model request.
+
+Provider failures are classified into structured reason codes
+(rate limiting, timeouts, temporary network/server errors,
+authentication, quota, and local budget exhaustion). Transient
+failures retry at most twice per operation with exponential backoff,
+only while request budget and the shift deadline remain; auth, quota,
+unknown, and local-budget failures are never retried. Raw provider
+errors are never persisted in shift state or events. When paid work
+is unavailable — budget exhaustion or an unretried/exhausted provider
+failure — the shift persistently enters **monitoring-only mode**: no
+further model or worker calls are made, unresolved queue work is
+preserved honestly, and cycles continue Sonar/source checks plus
+combined re-verification of previously proved witnesses. A shift
+that reaches its planned end in monitoring-only mode completes as
+`completed-degraded` (or `failed` with zero successful cycles).
+`shift-status` shows Omega/Tirion consumption and remaining budget,
+retry count, execution mode, provider status/reason, and reported
+usage. Costs and token counts are shown only when the provider
+actually reports them; otherwise they remain `Unavailable` and are
+never fabricated. `--max-cost-usd` is enforced before a request only
+when a reliable per-request cost estimate is available to the running
+integration (reported actuals are always checked between requests);
+Omega and Tirion may bill separately, so the monetary cap covers
+reported Omega provider usage, not Tirion's separate billing. A
+previously initialized queue that disappears is a recovery-required
+failure, never silently recreated.
 
 Limitations: one active child/cycle at a time; queue contents are
-snapshotted at initialization from the pinned source; advanced
-budget/provider-failure policy and the consolidated public shift
-report/export are later milestones (E3/E4). The offline tests use
+snapshotted at initialization from the pinned source; monetary
+budgeting is only as reliable as the provider usage/pricing the
+running integration actually receives; and the consolidated public
+shift report/export remains a later milestone (E4). The offline tests use
 injected fake clocks and scripted providers in temporary
 directories — they never produce submission evidence and never
 represent an actual unattended run.
@@ -387,6 +416,7 @@ src/mutation/rank.js   deterministic survivor ranking by mutator severity
 src/shift/queue.js     durable deterministic overnight work queue (E1; scheduling is a future milestone)
 src/shift/state.js     persistent shift state + append-only event log (E2)
 src/shift/scheduler.js overnight scheduler loop, monitoring, and recovery (E2)
+src/shift/provider.js  durable Omega request budgets, failure classification, bounded retries (E3)
 stryker.conf.json      mutation config (src/gate.js only, command runner)
 sonar-project.properties  SonarQube Cloud sources/tests/LCOV/exclusions
 .github/workflows/ci.yml  test + coverage + Sonar scan (token scoped to scan step)

@@ -6,6 +6,9 @@ import { join } from "node:path";
 import { cleanSuite, gitExecutable, prepareSnapshot, scanSnapshot } from "../mutation/proof.js";
 import { readSonar } from "../sonar.js";
 import { resumeOnce, runOnce } from "../once.js";
+import { requireModel } from "../config.js";
+import { buildProviderRegistry } from "../omega/provider.js";
+import { ProviderBudgetError, providerRetryDelayMs, wrapProviderRegistry } from "./provider.js";
 import { computeReportData, loadRunArtifacts } from "../report/morning.js";
 import { loadAuthoringState } from "../omega/receipts.js";
 import { acquireRunLock } from "../omega/run-lock.js";
@@ -24,6 +27,7 @@ import {
   createShiftState,
   formatShiftStatus,
   loadShiftState,
+  MAX_OMEGA_REQUESTS_PER_SHIFT,
   MAX_PROVED_PER_SHIFT,
   MAX_TIRION_ATTEMPTS_PER_SHIFT,
   persistShiftState,
@@ -82,6 +86,10 @@ function resolveServices(overrides = {}, abortPromise = null) {
     model: overrides.model,
     providerRegistry: overrides.providerRegistry,
     worker: overrides.worker,
+    env: overrides.env,
+    maxCostUsd: overrides.maxCostUsd,
+    costOfRequest: overrides.costOfRequest,
+    providerRetryBaseDelayMs: overrides.providerRetryBaseDelayMs,
   };
 }
 
@@ -100,6 +108,142 @@ function reserveAuthoringAttempt(ctx) {
   return true;
 }
 
+function monetaryEstimate(ctx, request) {
+  try {
+    const estimate = ctx.services.costOfRequest?.(request);
+    return Number.isFinite(estimate) && estimate >= 0 ? estimate : null;
+  } catch {
+    return null;
+  }
+}
+
+function omegaBudgetBlockedCode(ctx, request) {
+  const { state } = ctx;
+  if (state.executionMode !== "paid") return "local_budget_exhausted";
+  if (state.counters.omegaRequests >= state.limits.maxOmegaRequests) return "local_budget_exhausted";
+  const maxCostUsd = state.limits.maxCostUsd;
+  if (maxCostUsd !== null && maxCostUsd !== undefined) {
+    const estimate = request ? monetaryEstimate(ctx, request) : null;
+    const reported = state.usage.costUsd ?? 0;
+    if (estimate !== null && reported + estimate > maxCostUsd) return "monetary_budget_exhausted";
+    if (estimate === null && state.usage.costUsd !== null && state.usage.costUsd !== undefined
+      && state.usage.costUsd >= maxCostUsd) return "monetary_budget_exhausted";
+  }
+  return null;
+}
+
+function recordProviderUsage(ctx, usage) {
+  if (!usage) return;
+  const { state } = ctx;
+  let changed = false;
+  for (const field of ["promptTokens", "completionTokens", "reasoningTokens", "totalTokens", "costUsd"]) {
+    if (Number.isFinite(usage[field])) {
+      state.usage[field] = (state.usage[field] ?? 0) + usage[field];
+      changed = true;
+    }
+  }
+  if (!changed) return;
+  state.usage.reportedRequests += 1;
+  state.provider = { status: "available", reasonCode: null, updatedAt: ctx.services.now() };
+  persist(ctx);
+}
+
+function recordProviderSuccess(ctx) {
+  const { state } = ctx;
+  if (state.provider.status === "available" && state.provider.reasonCode === null) return;
+  state.provider = { status: "available", reasonCode: null, updatedAt: ctx.services.now() };
+  persist(ctx);
+}
+
+function enterMonitoringOnly(ctx, reasonCode, providerStatus = "unavailable") {
+  const { state } = ctx;
+  const changed = state.executionMode !== "monitoring-only";
+  state.executionMode = "monitoring-only";
+  state.provider = { status: providerStatus, reasonCode, updatedAt: ctx.services.now() };
+  state.lastError = { code: reasonCode, at: ctx.services.now() };
+  persist(ctx);
+  if (changed) {
+    emit(ctx, {
+      action: "execution-mode-changed",
+      result: reasonCode,
+      detail: { executionMode: "monitoring-only", providerStatus },
+    });
+  }
+}
+
+function recordProviderFailure(ctx, classified, { exhausted = false } = {}) {
+  // A blocked reserve after monitoring-only was entered for an actual
+  // provider failure must not overwrite that originating reason with
+  // the secondary local-budget refusal.
+  if (ctx.state.executionMode === "monitoring-only" && ctx.state.provider.status === "unavailable"
+    && (classified.code === "local_budget_exhausted" || classified.code === "monetary_budget_exhausted")) {
+    return;
+  }
+  const unavailable = exhausted || !classified.retryable;
+  if (unavailable) {
+    enterMonitoringOnly(ctx, classified.code, "unavailable");
+    return;
+  }
+  ctx.state.provider = { status: "degraded", reasonCode: classified.code, updatedAt: ctx.services.now() };
+  ctx.state.lastError = { code: classified.code, at: ctx.services.now() };
+  persist(ctx);
+}
+
+function recordProviderRetry(ctx, classified) {
+  ctx.state.counters.providerRetries += 1;
+  ctx.state.provider = { status: "degraded", reasonCode: classified.code, updatedAt: ctx.services.now() };
+  ctx.state.lastError = { code: classified.code, at: ctx.services.now() };
+  persist(ctx);
+}
+
+/**
+ * Durably reserve one Omega model request before it fires. The count
+ * is persisted synchronously, so retries, later child runs, and
+ * scheduler restarts all draw from the same shift budget. A blocked
+ * reservation transitions the shift to monitoring-only mode and
+ * throws a sanitized local-budget error without invoking the provider.
+ */
+function reserveOmegaRequest(ctx, request) {
+  const blocked = omegaBudgetBlockedCode(ctx, request);
+  if (blocked) {
+    recordProviderFailure(ctx, { code: blocked, retryable: false }, { exhausted: true });
+    throw new ProviderBudgetError(blocked);
+  }
+  ctx.state.counters.omegaRequests += 1;
+  persist(ctx);
+}
+
+function providerHooks(ctx) {
+  return {
+    reserve: (request) => reserveOmegaRequest(ctx, request),
+    hasBudget: (request) => omegaBudgetBlockedCode(ctx, request) === null,
+    blockedCode: (request) => omegaBudgetBlockedCode(ctx, request) ?? "local_budget_exhausted",
+    recordUsage: (usage) => recordProviderUsage(ctx, usage),
+    recordSuccess: () => recordProviderSuccess(ctx),
+    recordFailure: (classified, options) => recordProviderFailure(ctx, classified, options),
+    recordRetry: (classified) => recordProviderRetry(ctx, classified),
+    retryDelayMs: (retryIndex) => providerRetryDelayMs(retryIndex, ctx.services.providerRetryBaseDelayMs),
+    sleep: (ms) => ctx.services.sleep(ms),
+    nowMs: () => nowMs(ctx),
+    deadlineMs: Date.parse(ctx.state.plannedEndAt),
+  };
+}
+
+function budgetedRegistry(ctx) {
+  if (ctx.budgetedRegistry !== undefined) return ctx.budgetedRegistry;
+  const s = ctx.services;
+  let registry = s.providerRegistry;
+  if (registry === undefined || registry === null) {
+    const model = s.model ?? requireModel();
+    // The scheduler wrapper is the sole retryer for paid work: disable
+    // SDK-internal transport retries so every physical attempt is
+    // reserved and counted here.
+    registry = buildProviderRegistry(model, s.env ?? process.env, { retry: false }).registry;
+  }
+  ctx.budgetedRegistry = wrapProviderRegistry(registry, providerHooks(ctx));
+  return ctx.budgetedRegistry;
+}
+
 function childServices(ctx) {
   const s = ctx.services;
   const child = {
@@ -108,7 +252,7 @@ function childServices(ctx) {
     scanSnapshot: s.scanSnapshot,
   };
   if (s.model !== undefined) child.model = s.model;
-  if (s.providerRegistry !== undefined) child.providerRegistry = s.providerRegistry;
+  child.providerRegistry = budgetedRegistry(ctx);
   if (s.worker !== undefined) child.worker = s.worker;
   child.reserveAuthoringAttempt = () => reserveAuthoringAttempt(ctx);
   return child;
@@ -142,7 +286,9 @@ function emit(ctx, fields, ts = ctx.services.now()) {
 
 function recordFailure(ctx, error) {
   ctx.state.counters.consecutiveFailures += 1;
-  ctx.state.lastError = { code: reasonCodeFor(String(error?.message ?? error)), at: ctx.services.now() };
+  const code = error?.providerCode ?? error?.classification
+    ?? reasonCodeFor(String(error?.message ?? error));
+  ctx.state.lastError = { code, at: ctx.services.now() };
 }
 
 function failShift(ctx, code) {
@@ -447,6 +593,30 @@ async function monitoringCycle(ctx, prevSonar, reason) {
   return verificationOk;
 }
 
+function paidWorkBlockReason(ctx) {
+  const { state } = ctx;
+  if (state.executionMode === "monitoring-only") {
+    return state.provider.reasonCode ?? "local_budget_exhausted";
+  }
+  if (state.counters.omegaRequests >= state.limits.maxOmegaRequests) return "local_budget_exhausted";
+  if (state.counters.tirionAttempts >= MAX_TIRION_ATTEMPTS_PER_SHIFT) return "local_budget_exhausted";
+  if (state.counters.proved >= MAX_PROVED_PER_SHIFT) return "proved_limit_reached";
+  if (state.limits.maxCostUsd !== null && state.usage.costUsd !== null && state.usage.costUsd !== undefined
+    && state.usage.costUsd >= state.limits.maxCostUsd) return "monetary_budget_exhausted";
+  return null;
+}
+
+function refreshExecutionMode(ctx) {
+  const reason = paidWorkBlockReason(ctx);
+  if (reason && ctx.state.executionMode !== "monitoring-only") {
+    const providerStatus = reason === "proved_limit_reached"
+      || reason === "local_budget_exhausted"
+      || reason === "monetary_budget_exhausted" ? "available" : ctx.state.provider.status;
+    enterMonitoringOnly(ctx, reason, providerStatus);
+  }
+  return reason;
+}
+
 async function runCycle(ctx) {
   const { state } = ctx;
   state.currentCycle += 1;
@@ -480,10 +650,10 @@ async function runCycle(ctx) {
         } else {
           emit(ctx, { action: "source-verified", result: "passed" });
           syncCounters(ctx);
-          const limitsReached = state.counters.tirionAttempts >= MAX_TIRION_ATTEMPTS_PER_SHIFT
-            || state.counters.proved >= MAX_PROVED_PER_SHIFT;
-          if (limitsReached) {
-            if (!(await monitoringCycle(ctx, prevSonar, "limits-reached"))) result = FAILED;
+          const blockReason = refreshExecutionMode(ctx);
+          if (blockReason) {
+            const monitoringReason = state.provider.status !== "available" ? "monitoring-only" : "limits-reached";
+            if (!(await monitoringCycle(ctx, prevSonar, monitoringReason))) result = FAILED;
           } else {
             const claim = claimNextWork(queueArgs(ctx));
             if (claim.outcome === "claimed") {
@@ -711,7 +881,7 @@ async function runLoop(ctx) {
     if (state.counters.successfulCycles === 0) {
       state.status = "failed";
       state.lastError ??= { code: "no-successful-cycles", at: ctx.services.now() };
-    } else if (health === "passed" && state.counters.consecutiveFailures === 0) {
+    } else if (health === "passed" && state.counters.consecutiveFailures === 0 && state.executionMode === "paid") {
       state.status = "completed";
     } else {
       state.status = "completed-degraded";
@@ -751,7 +921,7 @@ function cleanupScratch(ctx) {
  * Create a new shift (duplicate creation is refused) and run its
  * scheduler loop to completion, failure, or graceful interruption.
  */
-export async function createAndRunShift({ stateDir, root, shiftId, durationMs, intervalMs, services } = {}) {
+export async function createAndRunShift({ stateDir, root, shiftId, durationMs, intervalMs, maxOmegaRequests, maxCostUsd, services } = {}) {
   assertSafeShiftId(shiftId);
   if (!Number.isInteger(durationMs) || durationMs <= 0) throw new Error("shift duration must be a positive finite number of milliseconds.");
   if (!Number.isInteger(intervalMs) || intervalMs <= 0) throw new Error("shift interval must be a positive finite number of milliseconds.");
@@ -763,6 +933,14 @@ export async function createAndRunShift({ stateDir, root, shiftId, durationMs, i
     const pins = pinRevisions(root);
     if (!pins.clean) throw new Error("Commit or set aside local changes before starting a shift.");
     const resolved = resolveServices(services);
+    const effectiveMaxOmegaRequests = maxOmegaRequests ?? services?.maxOmegaRequests ?? MAX_OMEGA_REQUESTS_PER_SHIFT;
+    if (!Number.isInteger(effectiveMaxOmegaRequests) || effectiveMaxOmegaRequests <= 0) {
+      throw new Error("maxOmegaRequests must be a positive integer.");
+    }
+    const effectiveMaxCostUsd = maxCostUsd ?? services?.maxCostUsd ?? null;
+    if (effectiveMaxCostUsd !== null && (!Number.isFinite(effectiveMaxCostUsd) || effectiveMaxCostUsd <= 0)) {
+      throw new Error("maxCostUsd must be null or a positive finite number.");
+    }
     const startedAt = resolved.now();
     const state = createShiftState({
       shiftId,
@@ -772,6 +950,8 @@ export async function createAndRunShift({ stateDir, root, shiftId, durationMs, i
       plannedEndAt: new Date(Date.parse(startedAt) + durationMs).toISOString(),
       durationMs,
       intervalMs,
+      maxOmegaRequests: effectiveMaxOmegaRequests,
+      maxCostUsd: effectiveMaxCostUsd,
     });
     const ctx = makeContext({ stateDir, root, state, services });
     try {

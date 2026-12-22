@@ -32,6 +32,7 @@ export function buildProvider(modelSpec, env = process.env, options = {}) {
   const provider = createProviderFromModel(modelSpec, {
     ...(apiKey ? { apiKey } : {}),
     timeoutMs: options.timeoutMs ?? 120000,
+    ...(options.retry !== undefined ? { retry: options.retry } : {}),
   });
   return { provider, keyEnv, hasKey: Boolean(apiKey) };
 }

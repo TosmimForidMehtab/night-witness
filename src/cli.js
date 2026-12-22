@@ -23,7 +23,7 @@ export const USAGE = `Night Witness commands:
   node src/cli.js resume --id <runId>  resume an interrupted once run from its checkpoint + receipts
   node src/cli.js report --id <runId>  generate offline morning report (.state/<runId>/morning.md)
   node src/cli.js export --id <runId>  export public-safe evidence to runs/<runId>/
-  node src/cli.js shift --id <shiftId> --hours <n>|--minutes <n> [--interval-minutes <n>]  run a persistent overnight shift (E2)
+  node src/cli.js shift --id <shiftId> --hours <n>|--minutes <n> [--interval-minutes <n>] [--max-omega-requests <n>] [--max-cost-usd <n>]  run a persistent overnight shift (E2/E3)
   node src/cli.js shift-resume --id <shiftId>  resume an interrupted shift from persisted state
   node src/cli.js shift-status --id <shiftId>  print read-only shift status`;
 
@@ -156,7 +156,7 @@ export function parseIdArg(rest) {
 export function parseShiftArgs(rest, command) {
   const fail = (message) => { throw new Error(message); };
   const allowed = command === "shift"
-    ? new Set(["--id", "--hours", "--minutes", "--interval-minutes"])
+    ? new Set(["--id", "--hours", "--minutes", "--interval-minutes", "--max-omega-requests", "--max-cost-usd"])
     : new Set(["--id"]);
   const values = {};
   const seen = new Set();
@@ -195,7 +195,14 @@ export function parseShiftArgs(rest, command) {
   const intervalMs = Math.round((values["--interval-minutes"] !== undefined ? positive(values["--interval-minutes"], "--interval-minutes") : 30) * 60000);
   if (!Number.isInteger(durationMs) || durationMs <= 0) fail("shift duration must be a positive finite duration.");
   if (!Number.isInteger(intervalMs) || intervalMs <= 0) fail("shift interval must be a positive finite duration.");
-  return { id: values["--id"], durationMs, intervalMs };
+  let maxOmegaRequests = 12;
+  if (values["--max-omega-requests"] !== undefined) {
+    const parsedMaxOmega = Number(values["--max-omega-requests"]);
+    if (!Number.isInteger(parsedMaxOmega) || parsedMaxOmega <= 0) fail("--max-omega-requests must be a positive integer.");
+    maxOmegaRequests = parsedMaxOmega;
+  }
+  const maxCostUsd = values["--max-cost-usd"] !== undefined ? positive(values["--max-cost-usd"], "--max-cost-usd") : null;
+  return { id: values["--id"], durationMs, intervalMs, maxOmegaRequests, maxCostUsd };
 }
 
 export async function main(argv = process.argv.slice(2), deps = {}) {
@@ -288,6 +295,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       const state = await createAndRunShift({
         stateDir, root: rootDir, shiftId: parsed.id,
         durationMs: parsed.durationMs, intervalMs: parsed.intervalMs,
+        maxOmegaRequests: parsed.maxOmegaRequests, maxCostUsd: parsed.maxCostUsd,
         services: deps.shiftServices,
       });
       log(`shift ${state.shiftId}: ${state.status}`);

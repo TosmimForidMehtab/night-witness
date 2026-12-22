@@ -15,6 +15,22 @@ export const SHIFT_SCHEMA_VERSION = 1;
 export const SHIFT_STATUSES = new Set(["running", "completed", "completed-degraded", "failed"]);
 export const MAX_PROVED_PER_SHIFT = 3;
 export const MAX_TIRION_ATTEMPTS_PER_SHIFT = 6;
+export const MAX_OMEGA_REQUESTS_PER_SHIFT = 12;
+export const EXECUTION_MODES = new Set(["paid", "monitoring-only"]);
+export const PROVIDER_STATUSES = new Set(["available", "degraded", "unavailable"]);
+export const PROVIDER_REASON_CODES = new Set([
+  "local_budget_exhausted",
+  "proved_limit_reached",
+  "monetary_budget_exhausted",
+  "monetary_budget_unavailable",
+  "provider_rate_limited",
+  "provider_timeout",
+  "temporary_network_failure",
+  "temporary_server_error",
+  "authentication_failed",
+  "provider_quota_exhausted",
+  "unknown_provider_failure",
+]);
 
 const COMMIT_SHA_PATTERN = /^[0-9a-f]{40}$/i;
 
@@ -35,7 +51,7 @@ function isNonNegativeInt(value) {
 }
 
 /** Create the initial persisted state for a new shift. */
-export function createShiftState({ shiftId, sourceSha, runnerRevision, startedAt, plannedEndAt, durationMs, intervalMs }) {
+export function createShiftState({ shiftId, sourceSha, runnerRevision, startedAt, plannedEndAt, durationMs, intervalMs, maxOmegaRequests = MAX_OMEGA_REQUESTS_PER_SHIFT, maxCostUsd = null }) {
   assertSafeShiftId(shiftId);
   return {
     schemaVersion: SHIFT_SCHEMA_VERSION,
@@ -61,6 +77,24 @@ export function createShiftState({ shiftId, sourceSha, runnerRevision, startedAt
     baselinePasses: null,
     runnerPid: process.pid,
     finalHealth: null,
+    limits: {
+      maxOmegaRequests,
+      maxCostUsd,
+    },
+    executionMode: "paid",
+    provider: {
+      status: "available",
+      reasonCode: null,
+      updatedAt: null,
+    },
+    usage: {
+      promptTokens: null,
+      completionTokens: null,
+      reasoningTokens: null,
+      totalTokens: null,
+      costUsd: null,
+      reportedRequests: 0,
+    },
     counters: {
       cyclesCompleted: 0,
       successfulCycles: 0,
@@ -68,6 +102,8 @@ export function createShiftState({ shiftId, sourceSha, runnerRevision, startedAt
       proved: 0,
       held: 0,
       tirionAttempts: 0,
+      omegaRequests: 0,
+      providerRetries: 0,
       recoveries: 0,
       interruptions: 0,
       consecutiveFailures: 0,
@@ -80,9 +116,36 @@ export function createShiftState({ shiftId, sourceSha, runnerRevision, startedAt
   };
 }
 
+/**
+ * Fill E3 fields on pre-E3 persisted state. Defaults are applied only
+ * when a field is absent; present-but-invalid values are rejected by
+ * validateShiftState below. Loading/validating an older terminal
+ * shift therefore works without rewriting its file.
+ */
+function normalizeShiftState(state) {
+  if (!state || typeof state !== "object" || Array.isArray(state)) return state;
+  state.limits ??= {};
+  if (state.limits && typeof state.limits === "object" && !Array.isArray(state.limits)) {
+    state.limits.maxOmegaRequests ??= MAX_OMEGA_REQUESTS_PER_SHIFT;
+    state.limits.maxCostUsd ??= null;
+  }
+  state.executionMode ??= "paid";
+  state.provider ??= { status: "available", reasonCode: null, updatedAt: null };
+  state.usage ??= {
+    promptTokens: null, completionTokens: null, reasoningTokens: null,
+    totalTokens: null, costUsd: null, reportedRequests: 0,
+  };
+  if (state.counters && typeof state.counters === "object" && !Array.isArray(state.counters)) {
+    state.counters.omegaRequests ??= 0;
+    state.counters.providerRetries ??= 0;
+  }
+  return state;
+}
+
 export function validateShiftState(state, shiftId, file) {
   const corrupt = (detail) => new Error(`Corrupt shift state at ${file}: ${detail}.`);
   if (!state || typeof state !== "object" || Array.isArray(state)) throw corrupt("not an object");
+  normalizeShiftState(state);
   if (state.schemaVersion !== SHIFT_SCHEMA_VERSION) {
     throw new Error(`Incompatible shift state schema version ${JSON.stringify(state.schemaVersion)} at ${file}; expected ${SHIFT_SCHEMA_VERSION}. Refusing to modify existing state.`);
   }
@@ -111,12 +174,30 @@ export function validateShiftState(state, shiftId, file) {
   if (state.baselinePasses !== null && !isNonNegativeInt(state.baselinePasses)) throw corrupt("baselinePasses must be null or a non-negative integer");
   const counters = state.counters;
   if (!counters || typeof counters !== "object" || Array.isArray(counters)) throw corrupt("missing counters");
-  for (const field of ["cyclesCompleted", "successfulCycles", "failedCycles", "proved", "held", "tirionAttempts", "recoveries", "interruptions", "consecutiveFailures"]) {
+  for (const field of ["cyclesCompleted", "successfulCycles", "failedCycles", "proved", "held", "tirionAttempts", "omegaRequests", "providerRetries", "recoveries", "interruptions", "consecutiveFailures"]) {
     if (!isNonNegativeInt(counters[field])) throw corrupt(`counters.${field} must be a non-negative integer`);
   }
   if (!Array.isArray(state.countedChildRunIds) || state.countedChildRunIds.some((id) => typeof id !== "string")) {
     throw corrupt("countedChildRunIds must be an array of strings");
   }
+  if (!state.limits || typeof state.limits !== "object" || Array.isArray(state.limits)) throw corrupt("missing limits");
+  if (!Number.isInteger(state.limits.maxOmegaRequests) || state.limits.maxOmegaRequests <= 0) throw corrupt("limits.maxOmegaRequests must be a positive integer");
+  if (state.limits.maxCostUsd !== null && state.limits.maxCostUsd !== undefined
+    && (!Number.isFinite(state.limits.maxCostUsd) || state.limits.maxCostUsd <= 0)) throw corrupt("limits.maxCostUsd must be null or a positive finite number");
+  if (!EXECUTION_MODES.has(state.executionMode)) throw corrupt(`unknown executionMode ${JSON.stringify(state.executionMode)}`);
+  if (!state.provider || typeof state.provider !== "object" || Array.isArray(state.provider)) throw corrupt("missing provider");
+  if (!PROVIDER_STATUSES.has(state.provider.status)) throw corrupt(`unknown provider.status ${JSON.stringify(state.provider.status)}`);
+  if (state.provider.reasonCode !== null && state.provider.reasonCode !== undefined
+    && !PROVIDER_REASON_CODES.has(state.provider.reasonCode)) throw corrupt(`unknown provider.reasonCode ${JSON.stringify(state.provider.reasonCode)}`);
+  if (state.provider.updatedAt !== null && state.provider.updatedAt !== undefined && !isValidTimestamp(state.provider.updatedAt)) throw corrupt("invalid provider.updatedAt");
+  if (!state.usage || typeof state.usage !== "object" || Array.isArray(state.usage)) throw corrupt("missing usage");
+  for (const field of ["promptTokens", "completionTokens", "reasoningTokens", "totalTokens"]) {
+    if (state.usage[field] !== null && state.usage[field] !== undefined
+      && (!Number.isFinite(state.usage[field]) || state.usage[field] < 0)) throw corrupt(`usage.${field} must be null or a non-negative finite number`);
+  }
+  if (state.usage.costUsd !== null && state.usage.costUsd !== undefined
+    && (!Number.isFinite(state.usage.costUsd) || state.usage.costUsd < 0)) throw corrupt("usage.costUsd must be null or a non-negative finite number");
+  if (!isNonNegativeInt(state.usage.reportedRequests)) throw corrupt("usage.reportedRequests must be a non-negative integer");
   if (state.runnerPid !== null && state.runnerPid !== undefined && (!Number.isInteger(state.runnerPid) || state.runnerPid <= 0)) throw corrupt("invalid runnerPid");
   if (state.finalHealth !== null && state.finalHealth !== undefined) {
     const fh = state.finalHealth;
@@ -309,8 +390,15 @@ export function formatShiftStatus(state, queueCounts, nowMs) {
     const minutes = totalMinutes % 60;
     return hours > 0 ? `${hours}h ${minutes}m` : `${minutes}m`;
   };
+  const limits = state.limits ?? {};
+  const maxOmegaRequests = limits.maxOmegaRequests ?? MAX_OMEGA_REQUESTS_PER_SHIFT;
+  const omegaRequests = state.counters.omegaRequests ?? 0;
+  const provider = state.provider ?? { status: "available", reasonCode: null };
+  const usage = state.usage ?? {};
+  const reported = (value) => (Number.isFinite(value) ? String(value) : "Unavailable");
   const currentActivity = state.status === "failed" ? "failed"
     : state.status !== "running" ? "completed"
+    : state.executionMode === "monitoring-only" ? "monitoring only"
     : state.activeChildRunId ? `executing child ${state.activeChildRunId}`
     : "waiting for next cycle";
   const lines = [
@@ -328,6 +416,11 @@ export function formatShiftStatus(state, queueCounts, nowMs) {
     `queue: proved ${state.counters.proved}  held ${state.counters.held}`
       + (queueCounts ? `  (pending ${queueCounts.pending}, in progress ${queueCounts.inProgress})` : ""),
     `worker invocations (authoring attempts): ${state.counters.tirionAttempts} of ${MAX_TIRION_ATTEMPTS_PER_SHIFT} (remaining ${Math.max(0, MAX_TIRION_ATTEMPTS_PER_SHIFT - state.counters.tirionAttempts)})`,
+    `omega requests: ${omegaRequests} of ${maxOmegaRequests} (remaining ${Math.max(0, maxOmegaRequests - omegaRequests)})`,
+    `provider retries: ${state.counters.providerRetries ?? 0}`,
+    `execution mode: ${state.executionMode ?? "paid"}`,
+    `provider: ${provider.status}${provider.reasonCode ? ` (${provider.reasonCode})` : ""}`,
+    `reported usage: requests=${usage.reportedRequests ?? 0} promptTokens=${reported(usage.promptTokens)} completionTokens=${reported(usage.completionTokens)} totalTokens=${reported(usage.totalTokens)} costUsd=${reported(usage.costUsd)}`,
     `recoveries: ${state.counters.recoveries}  interruptions: ${state.counters.interruptions}`,
     `active child: ${state.activeChildRunId ?? "none"}`,
     `current activity: ${currentActivity}`,

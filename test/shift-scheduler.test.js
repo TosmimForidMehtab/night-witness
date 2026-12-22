@@ -135,11 +135,22 @@ function makeServices({ clock, survivors = [survivorA, survivorB], gate = "OK", 
   return { services, counters };
 }
 
+function installProvider(services, generate) {
+  const provider = new EchoModelProvider();
+  provider.generate = generate;
+  services.providerRegistry = new ProviderRegistry().register(provider);
+  return provider;
+}
+
+function providerContent(request) {
+  return { content: request?.agent?.id === "scout" ? "BEHAVIOR: fixture allows requests" : "VERDICT: ACCEPT\nREASON: The boolean changes." };
+}
+
 test("CLI shift argument parsing is strict", () => {
   assert.deepEqual(parseShiftArgs(["--id", "night-01", "--hours", "7", "--interval-minutes", "30"], "shift"),
-    { id: "night-01", durationMs: 7 * 3600000, intervalMs: 30 * 60000 });
-  assert.deepEqual(parseShiftArgs(["--id=rehearsal-01", "--minutes=30", "--interval-minutes=10"], "shift"),
-    { id: "rehearsal-01", durationMs: 30 * 60000, intervalMs: 10 * 60000 });
+    { id: "night-01", durationMs: 7 * 3600000, intervalMs: 30 * 60000, maxOmegaRequests: 12, maxCostUsd: null });
+  assert.deepEqual(parseShiftArgs(["--id=rehearsal-01", "--minutes=30", "--interval-minutes=10", "--max-omega-requests=5", "--max-cost-usd=2.50"], "shift"),
+    { id: "rehearsal-01", durationMs: 30 * 60000, intervalMs: 10 * 60000, maxOmegaRequests: 5, maxCostUsd: 2.5 });
   assert.equal(parseShiftArgs(["--id", "night-01", "--hours", "2"], "shift").intervalMs, 30 * 60000);
   assert.throws(() => parseShiftArgs(["--id", "n", "--hours", "1", "--minutes", "30"], "shift"), /exactly one of --hours or --minutes/);
   assert.throws(() => parseShiftArgs(["--id", "n"], "shift"), /exactly one of --hours or --minutes/);
@@ -149,6 +160,9 @@ test("CLI shift argument parsing is strict", () => {
   assert.throws(() => parseShiftArgs(["--id", "../evil", "--hours", "1"], "shift"), /Unsafe or invalid shift id/);
   assert.throws(() => parseShiftArgs(["--id", "n", "--hours", "0"], "shift"), /positive finite/);
   assert.throws(() => parseShiftArgs(["--id", "n", "--hours", "1", "--interval-minutes", "-5"], "shift"), /positive finite/);
+  assert.throws(() => parseShiftArgs(["--id", "n", "--hours", "1", "--max-omega-requests", "0"], "shift"), /positive integer/);
+  assert.throws(() => parseShiftArgs(["--id", "n", "--hours", "1", "--max-omega-requests", "1.5"], "shift"), /positive integer/);
+  assert.throws(() => parseShiftArgs(["--id", "n", "--hours", "1", "--max-cost-usd", "-1"], "shift"), /positive finite/);
   assert.throws(() => parseShiftArgs(["--id", "n", "--hours"], "shift"), /Missing value for --hours/);
   assert.throws(() => parseShiftArgs(["--id", "n", "--hours", "1", "extra"], "shift"), /Unknown option extra/);
   assert.deepEqual(parseShiftArgs(["--id", "night-01"], "shift-status"), { id: "night-01" });
@@ -395,7 +409,7 @@ test("worker attempt limit persists across restart and stops paid authoring", as
       runChild: async (...args) => { childCalls += 1; return runOnce(...args); },
     },
   });
-  assert.equal(resumed.state.status, "completed");
+  assert.equal(resumed.state.status, "completed-degraded", "monitoring-only completion at the authoring limit is degraded");
   assert.equal(childCalls, 0, "no child execution once the authoring limit is reached");
   assert.equal(counters.worker, 1, "only the pre-kill first child ever invoked the worker");
 });
@@ -1113,4 +1127,212 @@ test("E2.4 existing terminal evidence does not bypass earlier-record validation"
     /Corrupt shift event log.*line 2/,
   );
   assert.equal(readFileSync(statePath, "utf8") + readFileSync(eventsPath, "utf8"), before, "malformed history reported without rewriting evidence");
+});
+
+test("E3 Omega request budget exhaustion transitions to monitoring-only without more paid calls", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services, counters } = makeServices({ clock });
+  let modelCalls = 0;
+  installProvider(services, async (request) => { modelCalls += 1; return providerContent(request); });
+  const state = await createAndRunShift({
+    stateDir, root, shiftId: "night-omega-budget",
+    durationMs: 20 * 60000, intervalMs: 10 * 60000, maxOmegaRequests: 2, services,
+  });
+  assert.equal(state.counters.omegaRequests, 2);
+  assert.equal(modelCalls, 2, "only Scout and Examiner for the first child fired");
+  assert.equal(counters.worker, 1);
+  assert.equal(state.executionMode, "monitoring-only");
+  assert.equal(state.status, "completed-degraded");
+  const queue = loadShiftQueue({ stateDir, shiftId: "night-omega-budget", sourceSha: state.sourceSha, runnerRevision: state.runnerRevision });
+  assert.equal(queue.items.find((i) => i.fingerprint === fingerprintA).status, "proved");
+  assert.equal(queue.items.find((i) => i.fingerprint === fingerprintB).status, "pending", "unattempted work preserved, not fabricated or held");
+  const events = readShiftEvents(stateDir, "night-omega-budget");
+  assert.ok(events.some((e) => e.action === "execution-mode-changed" && e.result === "local_budget_exhausted"));
+  const status = getShiftStatus({ stateDir, shiftId: "night-omega-budget", now: clock.now });
+  assert.ok(status.lines.some((l) => l.includes("omega requests: 2 of 2 (remaining 0)")));
+  assert.ok(status.lines.some((l) => l.includes("execution mode: monitoring-only")));
+});
+
+test("E3 transient provider failure retries within budget and succeeds; missing usage stays unavailable", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services, counters } = makeServices({ clock, survivors: [survivorA] });
+  let modelCalls = 0;
+  installProvider(services, async (request) => {
+    modelCalls += 1;
+    if (modelCalls === 1) throw Object.assign(new Error("temporary upstream failure NVIDIA_API_KEY=synthetic-sentinel"), { status: 503 });
+    return providerContent(request);
+  });
+  const state = await createAndRunShift({
+    stateDir, root, shiftId: "night-retry-success",
+    durationMs: 10 * 60000, intervalMs: 10 * 60000, services,
+  });
+  assert.equal(modelCalls, 3, "failed Scout attempt, Scout retry, Examiner");
+  assert.equal(state.counters.omegaRequests, 3);
+  assert.equal(state.counters.providerRetries, 1);
+  assert.equal(state.counters.proved, 1);
+  assert.equal(counters.worker, 1);
+  assert.equal(state.provider.status, "available");
+  assert.equal(state.usage.reportedRequests, 0);
+  assert.equal(state.usage.costUsd, null, "missing cost information is never fabricated");
+  assert.equal(state.usage.promptTokens, null);
+  const persisted = readFileSync(shiftStatePath(stateDir, "night-retry-success"), "utf8")
+    + readFileSync(shiftEventsPath(stateDir, "night-retry-success"), "utf8");
+  assert.ok(!persisted.includes("synthetic-sentinel"));
+});
+
+test("E3 persistent rate limiting is bounded to two retries, then monitoring-only with no paid calls", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services, counters } = makeServices({ clock });
+  let modelCalls = 0;
+  installProvider(services, async () => {
+    modelCalls += 1;
+    throw Object.assign(new Error("rate limit exceeded NVIDIA_API_KEY=synthetic-sentinel"), { status: 429 });
+  });
+  const state = await createAndRunShift({
+    stateDir, root, shiftId: "night-rate-limited",
+    durationMs: 30 * 60000, intervalMs: 10 * 60000, services,
+  });
+  assert.equal(modelCalls, 3, "initial attempt plus at most two retries");
+  assert.equal(state.counters.providerRetries, 2);
+  assert.equal(state.executionMode, "monitoring-only");
+  assert.equal(state.provider.status, "unavailable");
+  assert.equal(state.provider.reasonCode, "provider_rate_limited");
+  assert.equal(counters.worker, 0);
+  const queue = loadShiftQueue({ stateDir, shiftId: "night-rate-limited", sourceSha: state.sourceSha, runnerRevision: state.runnerRevision });
+  assert.equal(queue.items.find((i) => i.fingerprint === fingerprintA).status, "held");
+  assert.equal(queue.items.find((i) => i.fingerprint === fingerprintB).status, "pending");
+  const persisted = readFileSync(shiftStatePath(stateDir, "night-rate-limited"), "utf8")
+    + readFileSync(shiftEventsPath(stateDir, "night-rate-limited"), "utf8");
+  assert.ok(!persisted.includes("synthetic-sentinel"));
+  assert.ok(readShiftEvents(stateDir, "night-rate-limited").some((e) => e.action === "monitoring-completed"));
+});
+
+test("E3 authentication and quota failures are never retried", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  for (const [shiftId, failure, reasonCode] of [
+    ["night-auth", Object.assign(new Error("invalid API key synthetic-sentinel"), { status: 401 }), "authentication_failed"],
+    ["night-quota", Object.assign(new Error("quota exhausted synthetic-sentinel"), { status: 402 }), "provider_quota_exhausted"],
+  ]) {
+    const clock = new FakeClock();
+    const { services, counters } = makeServices({ clock, survivors: [survivorA] });
+    let modelCalls = 0;
+    installProvider(services, async () => { modelCalls += 1; throw failure; });
+    const state = await createAndRunShift({
+      stateDir, root, shiftId,
+      durationMs: 10 * 60000, intervalMs: 10 * 60000, services,
+    });
+    assert.equal(modelCalls, 1, `${reasonCode} must not retry`);
+    assert.equal(state.counters.providerRetries, 0);
+    assert.equal(state.executionMode, "monitoring-only");
+    assert.equal(state.provider.reasonCode, reasonCode);
+    assert.equal(counters.worker, 0);
+    const persisted = readFileSync(shiftStatePath(stateDir, shiftId), "utf8")
+      + readFileSync(shiftEventsPath(stateDir, shiftId), "utf8");
+    assert.ok(!persisted.includes("synthetic-sentinel"));
+  }
+});
+
+test("E3 deadline during provider backoff prevents the retry from firing", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock, survivors: [survivorA] });
+  let modelCalls = 0;
+  installProvider(services, async () => {
+    modelCalls += 1;
+    throw Object.assign(new Error("temporary server error"), { status: 503 });
+  });
+  const state = await createAndRunShift({
+    stateDir, root, shiftId: "night-backoff-deadline",
+    durationMs: 1000, intervalMs: 1000, services,
+  });
+  assert.equal(modelCalls, 1, "retry would cross the planned end, so it never fired");
+  assert.equal(state.counters.providerRetries, 0);
+  assert.equal(state.executionMode, "monitoring-only");
+  assert.equal(state.provider.reasonCode, "temporary_server_error");
+});
+
+test("E3 monetary budget uses reliable pricing before firing and reports actual cost", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services, counters } = makeServices({ clock, survivors: [survivorA] });
+  let modelCalls = 0;
+  installProvider(services, async (request) => {
+    modelCalls += 1;
+    return { ...providerContent(request), usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15, costUsd: 0.6 } };
+  });
+  services.costOfRequest = () => 0.6;
+  const state = await createAndRunShift({
+    stateDir, root, shiftId: "night-money-budget",
+    durationMs: 10 * 60000, intervalMs: 10 * 60000, maxCostUsd: 1, services,
+  });
+  assert.equal(modelCalls, 1, "second request refused before firing: 0.6 reported + 0.6 estimated > 1.0");
+  assert.equal(counters.worker, 0);
+  assert.equal(state.usage.costUsd, 0.6);
+  assert.equal(state.usage.reportedRequests, 1);
+  assert.equal(state.usage.promptTokens, 10);
+  assert.equal(state.provider.reasonCode, "monetary_budget_exhausted");
+  assert.equal(state.executionMode, "monitoring-only");
+});
+
+test("E3 Omega budget persists across restart and finished-checkpoint reuse consumes no request", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services, counters } = makeServices({ clock, survivors: [survivorA] });
+  let modelCalls = 0;
+  installProvider(services, async (request) => { modelCalls += 1; return providerContent(request); });
+  let crashed = false;
+  services.runChild = async (childRunId, childRoot, overrides) => {
+    const code = await runOnce(childRunId, childRoot, overrides);
+    if (!crashed) {
+      crashed = true;
+      const eventsFile = join(stateDir, childRunId, "events.jsonl");
+      const lines = readFileSync(eventsFile, "utf8").trim().split("\n")
+        .filter((l) => JSON.parse(l).action !== "decision");
+      writeFileSync(eventsFile, `${lines.join("\n")}\n`);
+      throw new Error("simulated crash before queue finalization");
+    }
+    return code;
+  };
+  const state = await createAndRunShift({
+    stateDir, root, shiftId: "night-budget-restart",
+    durationMs: 20 * 60000, intervalMs: 10 * 60000, services,
+  });
+  assert.equal(state.status, "completed");
+  assert.equal(modelCalls, 2, "finished-checkpoint resume made no new model requests");
+  assert.equal(state.counters.omegaRequests, 2, "reservations persisted across the crash/restart cycle");
+  assert.equal(counters.worker, 1, "receipt reuse invoked no additional Tirion attempt");
+  assert.equal(state.counters.tirionAttempts, 1);
+});
+
+test("E3 pre-E3 shift state loads with durable defaults and remains read-only via status", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock, survivors: [survivorA] });
+  await createAndRunShift({
+    stateDir, root, shiftId: "night-legacy-state",
+    durationMs: 10 * 60000, intervalMs: 10 * 60000, services,
+  });
+  const statePath = shiftStatePath(stateDir, "night-legacy-state");
+  const legacy = JSON.parse(readFileSync(statePath, "utf8"));
+  delete legacy.limits;
+  delete legacy.executionMode;
+  delete legacy.provider;
+  delete legacy.usage;
+  delete legacy.counters.omegaRequests;
+  delete legacy.counters.providerRetries;
+  writeFileSync(statePath, `${JSON.stringify(legacy, null, 2)}\n`);
+  const before = readFileSync(statePath, "utf8");
+  const status = getShiftStatus({ stateDir, shiftId: "night-legacy-state", now: clock.now });
+  assert.equal(status.state.executionMode, "paid");
+  assert.equal(status.state.limits.maxOmegaRequests, 12);
+  assert.equal(status.state.counters.omegaRequests, 0);
+  assert.ok(status.lines.some((l) => l.includes("omega requests: 0 of 12")));
+  assert.ok(status.lines.some((l) => l.includes("costUsd=Unavailable")));
+  assert.equal(readFileSync(statePath, "utf8"), before, "status did not rewrite legacy state");
+  const resumed = await resumeShift({ stateDir, root, shiftId: "night-legacy-state", services });
+  assert.equal(resumed.outcome, "already-completed");
+  assert.equal(readFileSync(statePath, "utf8"), before, "terminal resume did not rewrite legacy state");
 });
