@@ -17,6 +17,8 @@ import {
 } from "../src/shift/scheduler.js";
 import { loadShiftState, readShiftEvents, shiftEventsPath, shiftStatePath } from "../src/shift/state.js";
 import { loadShiftQueue, OUTCOME_REASON_DESCRIPTIONS } from "../src/shift/queue.js";
+import { generateShiftReport } from "../src/shift/report.js";
+import { generateShiftPublicExport } from "../src/shift/export.js";
 
 // Offline scheduler tests: real git fixture repos, fake clocks/services,
 // real runOnce/resumeOnce child orchestration with scripted providers.
@@ -1127,6 +1129,499 @@ test("E2.4 existing terminal evidence does not bypass earlier-record validation"
     /Corrupt shift event log.*line 2/,
   );
   assert.equal(readFileSync(statePath, "utf8") + readFileSync(eventsPath, "utf8"), before, "malformed history reported without rewriting evidence");
+});
+
+test("E4.1 consolidated report independently verifies multiple children and is repeatable", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock });
+  const state = await createAndRunShift({
+    stateDir, root, shiftId: "night-report-ok",
+    durationMs: 20 * 60000, intervalMs: 10 * 60000, services,
+  });
+  assert.equal(state.status, "completed");
+  const queue = loadShiftQueue({ stateDir, shiftId: "night-report-ok", sourceSha: state.sourceSha, runnerRevision: state.runnerRevision });
+  const evidenceBefore = new Map([
+    ["state", readFileSync(shiftStatePath(stateDir, "night-report-ok"), "utf8")],
+    ["queue", readFileSync(join(stateDir, "shifts", "night-report-ok", "queue.json"), "utf8")],
+    ["events", readFileSync(shiftEventsPath(stateDir, "night-report-ok"), "utf8")],
+    ...queue.items.map((item) => [item.childRunId, readFileSync(join(stateDir, item.childRunId, "witness.patch"), "utf8")]),
+  ]);
+  const first = await generateShiftReport({ stateDir, shiftId: "night-report-ok" });
+  const second = await generateShiftReport({ stateDir, shiftId: "night-report-ok" });
+  assert.equal(second.markdown, first.markdown, "unchanged evidence produces identical output");
+  assert.equal(readFileSync(first.reportPath, "utf8"), first.markdown);
+  assert.equal(first.reportPath, join(stateDir, "shifts", "night-report-ok", "morning.md"));
+  assert.deepEqual(first.data.summary, {
+    total: 2, verified: 2, queueProvedClaims: 2, unverifiedClaims: 0, held: 0, pending: 0, inProgress: 0,
+  });
+  assert.match(first.markdown, /Independently verified regression tests:\*\* 2/);
+  assert.ok(first.markdown.includes(fingerprintA));
+  assert.ok(first.markdown.includes(fingerprintB.replaceAll("\\", "\\\\")), "escaped fingerprint B is present");
+  assert.ok(first.markdown.includes("Survived → Killed"));
+  for (const item of queue.items) {
+    assert.ok(first.markdown.includes(`../../${item.childRunId}/witness.patch`), `missing patch link for ${item.childRunId}`);
+    assert.equal(readFileSync(join(stateDir, item.childRunId, "witness.patch"), "utf8"), evidenceBefore.get(item.childRunId));
+  }
+  assert.match(first.markdown, /rehearsal-length shift/);
+  assert.match(first.markdown, /costUsd=Unavailable/, "missing usage remains unavailable");
+  assert.equal(readFileSync(shiftStatePath(stateDir, "night-report-ok"), "utf8"), evidenceBefore.get("state"));
+  assert.equal(readFileSync(join(stateDir, "shifts", "night-report-ok", "queue.json"), "utf8"), evidenceBefore.get("queue"));
+  assert.equal(readFileSync(shiftEventsPath(stateDir, "night-report-ok"), "utf8"), evidenceBefore.get("events"));
+  const lines = [];
+  assert.equal(await main(["shift-report", "--id", "night-report-ok"], { cwd: root, log: (l) => lines.push(String(l)), errorLog: (l) => lines.push(String(l)) }), 0);
+  assert.ok(lines.some((l) => l.includes("verified: 2")));
+});
+
+test("E4.1 monitoring-only degraded shift report preserves held and pending work honestly", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock });
+  installProvider(services, async () => {
+    throw Object.assign(new Error("rate limit exceeded synthetic-sentinel"), { status: 429 });
+  });
+  const state = await createAndRunShift({
+    stateDir, root, shiftId: "night-report-degraded",
+    durationMs: 20 * 60000, intervalMs: 10 * 60000, services,
+  });
+  assert.equal(state.status, "completed-degraded");
+  assert.equal(state.executionMode, "monitoring-only");
+  const { markdown, data } = await generateShiftReport({ stateDir, shiftId: "night-report-degraded" });
+  assert.equal(data.summary.verified, 0);
+  assert.equal(data.summary.held, 1);
+  assert.equal(data.summary.pending, 1);
+  assert.match(markdown, /monitoring-only/);
+  assert.match(markdown, /provider\\_rate\\_limited/);
+  assert.match(markdown, /Restore provider availability or budget/);
+  assert.ok(!markdown.includes("synthetic-sentinel"));
+});
+
+test("E4.1 failed and incomplete shifts render explicit evidence gaps", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const failedServices = makeServices({ clock, gate: "ERROR", survivors: [survivorA] }).services;
+  const failed = await createAndRunShift({
+    stateDir, root, shiftId: "night-report-failed",
+    durationMs: 10 * 60000, intervalMs: 10 * 60000, services: failedServices,
+  });
+  assert.equal(failed.status, "failed");
+  const failedReport = await generateShiftReport({ stateDir, shiftId: "night-report-failed" });
+  assert.equal(failedReport.data.summary.verified, 0);
+  assert.match(failedReport.markdown, /Final status:\*\* failed/);
+  assert.match(failedReport.markdown, /Queue evidence unavailable/);
+  assert.match(failedReport.markdown, /does not prove uninterrupted/);
+
+  const interruptedClock = new FakeClock();
+  const interruptedServices = makeServices({ clock: interruptedClock }).services;
+  let sleeps = 0;
+  const crashingSleep = async (ms) => {
+    sleeps += 1;
+    if (sleeps === 1) throw new Error("simulated process kill");
+    interruptedClock.t += ms;
+  };
+  await assert.rejects(createAndRunShift({
+    stateDir, root, shiftId: "night-report-interrupted",
+    durationMs: 30 * 60000, intervalMs: 10 * 60000,
+    services: { ...interruptedServices, sleep: crashingSleep },
+  }), /simulated process kill/);
+  const interruptedReport = await generateShiftReport({ stateDir, shiftId: "night-report-interrupted" });
+  assert.equal(interruptedReport.data.state.status, "running");
+  assert.equal(interruptedReport.data.summary.verified, 1);
+  assert.equal(interruptedReport.data.summary.pending, 1);
+  assert.match(interruptedReport.markdown, /still running — this report is an evidence snapshot/);
+  assert.match(interruptedReport.markdown, /Let the shift continue, or resume it/);
+});
+
+test("E4.1 unverified queue claims and invalid event history are reported without promotion", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock, survivors: [survivorA] });
+  const state = await createAndRunShift({
+    stateDir, root, shiftId: "night-report-invalid",
+    durationMs: 10 * 60000, intervalMs: 10 * 60000, services,
+  });
+  assert.equal(state.status, "completed");
+  const queue = loadShiftQueue({ stateDir, shiftId: "night-report-invalid", sourceSha: state.sourceSha, runnerRevision: state.runnerRevision });
+  const childId = queue.items[0].childRunId;
+  const witnessPath = join(stateDir, childId, "witness-attempt-1.test.js");
+  const eventsPath = shiftEventsPath(stateDir, "night-report-invalid");
+  writeFileSync(witnessPath, `${readFileSync(witnessPath, "utf8")}// tampered after completion\n`);
+  const tamperedWitness = readFileSync(witnessPath, "utf8");
+  const invalid = await generateShiftReport({ stateDir, shiftId: "night-report-invalid" });
+  assert.equal(invalid.data.summary.verified, 0);
+  assert.equal(invalid.data.summary.unverifiedClaims, 1);
+  assert.match(invalid.markdown, /Independently verified regression tests:\*\* 0/);
+  assert.match(invalid.markdown, /queue claim not verified/);
+  assert.equal(readFileSync(witnessPath, "utf8"), tamperedWitness, "generation did not modify child evidence");
+
+  const lines = readFileSync(eventsPath, "utf8").trim().split("\n");
+  lines[1] = "{\"seq\":2,\"action\":";
+  writeFileSync(eventsPath, `${lines.join("\n")}\n`);
+  const eventsBefore = readFileSync(eventsPath, "utf8");
+  const corruptHistory = await generateShiftReport({ stateDir, shiftId: "night-report-invalid" });
+  assert.match(corruptHistory.markdown, /Event history invalid.*line 2/);
+  assert.equal(readFileSync(eventsPath, "utf8"), eventsBefore, "generation did not rewrite corrupt history");
+});
+
+test("E4.2 held queue items never count as verified even when child artifacts verify PROVED", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock, survivors: [survivorA] });
+  await createAndRunShift({
+    stateDir, root, shiftId: "night-held-proved-child",
+    durationMs: 10 * 60000, intervalMs: 10 * 60000, services,
+  });
+  const queuePath = join(stateDir, "shifts", "night-held-proved-child", "queue.json");
+  const queue = JSON.parse(readFileSync(queuePath, "utf8"));
+  const item = queue.items[0];
+  item.status = "held";
+  item.outcome = { status: "held", reasonCode: "manual_hold", reason: "Held for human review.", at: item.updatedAt };
+  queue.updatedAt = item.updatedAt;
+  writeFileSync(queuePath, `${JSON.stringify(queue, null, 2)}\n`);
+  const { markdown, data } = await generateShiftReport({ stateDir, shiftId: "night-held-proved-child" });
+  assert.equal(data.rows[0].childVerified, true);
+  assert.equal(data.rows[0].verified, false);
+  assert.equal(data.summary.verified, 0);
+  assert.equal(data.summary.held, 1);
+  assert.match(markdown, /Independently verified regression tests:\*\* 0/);
+  assert.ok(data.issues.some((i) => i.includes("child evidence verifies PROVED but queue status is held")));
+});
+
+test("E4.2 missing or empty event history is an explicit evidence gap", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock, survivors: [survivorA] });
+  await createAndRunShift({
+    stateDir, root, shiftId: "night-empty-events",
+    durationMs: 10 * 60000, intervalMs: 10 * 60000, services,
+  });
+  const eventsPath = shiftEventsPath(stateDir, "night-empty-events");
+  writeFileSync(eventsPath, "");
+  const { markdown, data } = await generateShiftReport({ stateDir, shiftId: "night-empty-events" });
+  assert.equal(data.eventValidation.ok, true);
+  assert.equal(data.eventValidation.records, 0);
+  assert.ok(data.issues.some((i) => i.includes("zero recorded events are not valid evidence")));
+  assert.match(markdown, /zero recorded events are not valid evidence/);
+  assert.match(markdown, /Event history:\*\* 0 validated record/);
+  await assert.rejects(
+    generateShiftPublicExport({ stateDir, runsDir: join(root, "runs"), shiftId: "night-empty-events" }),
+    /event history is missing or empty/,
+  );
+  assert.equal(existsSync(join(root, "runs", "night-empty-events")), false);
+});
+
+test("E4.2 public export of multiple verified children is deterministic and preserves private evidence", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock });
+  const state = await createAndRunShift({
+    stateDir, root, shiftId: "night-export-ok",
+    durationMs: 20 * 60000, intervalMs: 10 * 60000, services,
+  });
+  const runsDir = join(root, "runs");
+  const queue = loadShiftQueue({ stateDir, shiftId: "night-export-ok", sourceSha: state.sourceSha, runnerRevision: state.runnerRevision });
+  const privateBefore = new Map([
+    ["state", readFileSync(shiftStatePath(stateDir, "night-export-ok"), "utf8")],
+    ["queue", readFileSync(join(stateDir, "shifts", "night-export-ok", "queue.json"), "utf8")],
+    ["events", readFileSync(shiftEventsPath(stateDir, "night-export-ok"), "utf8")],
+    ...queue.items.map((item) => [item.childRunId, readFileSync(join(stateDir, item.childRunId, "witness.patch"), "utf8")]),
+  ]);
+  const first = await generateShiftPublicExport({ stateDir, runsDir, shiftId: "night-export-ok" });
+  const bundleNames = readdirSync(first.exportDir).sort();
+  assert.deepEqual(bundleNames, ["events.jsonl", "morning.md", "summary.json"]);
+  const firstBytes = new Map(bundleNames.map((name) => [name, readFileSync(join(first.exportDir, name), "utf8")]));
+  const second = await generateShiftPublicExport({ stateDir, runsDir, shiftId: "night-export-ok" });
+  assert.deepEqual(second.summary, first.summary);
+  for (const name of bundleNames) assert.equal(readFileSync(join(first.exportDir, name), "utf8"), firstBytes.get(name), `${name} deterministic`);
+  assert.equal(first.summary.schemaVersion, 1);
+  assert.equal(first.summary.shiftId, "night-export-ok");
+  assert.equal(first.summary.durationClass, "rehearsal-length");
+  assert.equal(first.summary.verification.verified, 2);
+  assert.deepEqual(first.summary.cases.map((c) => c.verified), [true, true]);
+  assert.deepEqual(first.summary.cases.map((c) => c.mutationId), [
+    `src/gate.js:1:${COLUMN}:BooleanLiteral`,
+    `src/gate.js:1:${COLUMN_B}:StringLiteral`,
+  ]);
+  const publicEvents = firstBytes.get("events.jsonl").trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual(publicEvents.map((e) => e.seq), publicEvents.map((_, i) => i + 1));
+  const timestamps = publicEvents.map((e) => Date.parse(e.ts));
+  assert.ok(timestamps.every((ts, i) => i === 0 || ts >= timestamps[i - 1]), "public events chronological");
+  assert.ok(publicEvents.some((e) => e.source === "child" && e.action === "child/decision" && e.status === "PROVED"));
+  const joined = [...firstBytes.values()].join("\n");
+  assert.ok(!joined.includes(root), "no absolute local paths");
+  assert.ok(!joined.includes(".state/"), "no private state links");
+  assert.ok(!joined.includes("witness.patch"), "private patch is not exported or linked");
+  assert.match(firstBytes.get("morning.md"), /Independently verified regression tests:\*\* 2/);
+  assert.ok(firstBytes.get("morning.md").includes("[events.jsonl](events.jsonl)"));
+  assert.ok(firstBytes.get("morning.md").includes("[summary.json](summary.json)"));
+  assert.equal(readFileSync(shiftStatePath(stateDir, "night-export-ok"), "utf8"), privateBefore.get("state"));
+  assert.equal(readFileSync(join(stateDir, "shifts", "night-export-ok", "queue.json"), "utf8"), privateBefore.get("queue"));
+  assert.equal(readFileSync(shiftEventsPath(stateDir, "night-export-ok"), "utf8"), privateBefore.get("events"));
+  for (const item of queue.items) {
+    assert.equal(readFileSync(join(stateDir, item.childRunId, "witness.patch"), "utf8"), privateBefore.get(item.childRunId));
+  }
+  const lines = [];
+  assert.equal(await main(["shift-export", "--id", "night-export-ok"], { cwd: root, log: (l) => lines.push(String(l)), errorLog: (l) => lines.push(String(l)) }), 0);
+  assert.ok(lines.some((l) => l.includes("verified: 2")));
+});
+
+test("E4.2 degraded monitoring-only and failed terminal shifts export honestly", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const degradedClock = new FakeClock();
+  const degradedServices = makeServices({ clock: degradedClock, survivors: [survivorA] }).services;
+  installProvider(degradedServices, async () => {
+    throw Object.assign(new Error("rate limit synthetic-sentinel"), { status: 429 });
+  });
+  const degraded = await createAndRunShift({
+    stateDir, root, shiftId: "night-export-degraded",
+    durationMs: 10 * 60000, intervalMs: 10 * 60000, services: degradedServices,
+  });
+  assert.equal(degraded.status, "completed-degraded");
+  const degradedExport = await generateShiftPublicExport({ stateDir, runsDir: join(root, "runs"), shiftId: "night-export-degraded" });
+  assert.equal(degradedExport.summary.status, "completed-degraded");
+  assert.equal(degradedExport.summary.resources.executionMode, "monitoring-only");
+  assert.equal(degradedExport.summary.verification.held, 1);
+  assert.ok(degradedExport.summary.limitations.some((l) => l.code === "monitoring_only"));
+  assert.ok(!Object.values(degradedExport.files).join("\n").includes("synthetic-sentinel"));
+
+  const failedRepo = fixtureRepo(t);
+  const failedClock = new FakeClock();
+  const failedServices = makeServices({ clock: failedClock, gate: "ERROR", survivors: [survivorA] }).services;
+  const failed = await createAndRunShift({
+    stateDir: failedRepo.stateDir, root: failedRepo.root, shiftId: "night-export-failed",
+    durationMs: 10 * 60000, intervalMs: 10 * 60000, services: failedServices,
+  });
+  assert.equal(failed.status, "failed");
+  const collisionDir = join(failedRepo.root, "runs", "night-export-failed");
+  mkdirSync(collisionDir, { recursive: true });
+  writeFileSync(join(collisionDir, "summary.json"), `${JSON.stringify({ schemaVersion: 1, runId: "night-export-failed" })}\n`);
+  writeFileSync(join(collisionDir, "morning.md"), "single-case bundle\n");
+  writeFileSync(join(collisionDir, "events.jsonl"), "single-case events\n");
+  const collisionBefore = ["summary.json", "morning.md", "events.jsonl"].map((n) => readFileSync(join(collisionDir, n), "utf8"));
+  await assert.rejects(
+    generateShiftPublicExport({ stateDir: failedRepo.stateDir, runsDir: join(failedRepo.root, "runs"), shiftId: "night-export-failed" }),
+    /not a shift bundle.*single-case bundle/,
+  );
+  assert.deepEqual(["summary.json", "morning.md", "events.jsonl"].map((n) => readFileSync(join(collisionDir, n), "utf8")), collisionBefore);
+  rmSync(collisionDir, { recursive: true, force: true });
+  const failedExport = await generateShiftPublicExport({ stateDir: failedRepo.stateDir, runsDir: join(failedRepo.root, "runs"), shiftId: "night-export-failed" });
+  assert.equal(failedExport.summary.status, "failed");
+  assert.equal(failedExport.summary.verification.total, 0);
+  assert.ok(failedExport.summary.limitations.some((l) => l.code === "queue_not_initialized"));
+  assert.match(failedExport.files["morning.md"], /Shift failed/);
+});
+
+test("E4.2 non-terminal export is rejected; interrupted then resumed shift exports as interrupted", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock });
+  let sleeps = 0;
+  const crashingSleep = async (ms) => {
+    sleeps += 1;
+    if (sleeps === 1) throw new Error("simulated process kill");
+    clock.t += ms;
+  };
+  await assert.rejects(createAndRunShift({
+    stateDir, root, shiftId: "night-export-interrupted",
+    durationMs: 30 * 60000, intervalMs: 10 * 60000,
+    services: { ...services, sleep: crashingSleep },
+  }), /simulated process kill/);
+  await assert.rejects(
+    generateShiftPublicExport({ stateDir, runsDir: join(root, "runs"), shiftId: "night-export-interrupted" }),
+    /non-terminal shift/,
+  );
+  assert.equal(existsSync(join(root, "runs", "night-export-interrupted")), false);
+  const resumed = await resumeShift({ stateDir, root, shiftId: "night-export-interrupted", services });
+  assert.equal(resumed.state.status, "completed");
+  const exported = await generateShiftPublicExport({ stateDir, runsDir: join(root, "runs"), shiftId: "night-export-interrupted" });
+  assert.equal(exported.summary.interrupted, true);
+  assert.equal(exported.summary.durationClass, "rehearsal-length");
+  assert.equal(exported.summary.verification.verified, 2);
+  assert.match(exported.files["morning.md"], /was interrupted/);
+
+  const overnightRepo = fixtureRepo(t);
+  const overnightClock = new FakeClock();
+  const overnightServices = makeServices({ clock: overnightClock, survivors: [survivorA] }).services;
+  await createAndRunShift({
+    stateDir: overnightRepo.stateDir, root: overnightRepo.root, shiftId: "night-export-overnight",
+    durationMs: 6 * 3600000, intervalMs: 6 * 3600000, services: overnightServices,
+  });
+  const overnight = await generateShiftPublicExport({ stateDir: overnightRepo.stateDir, runsDir: join(overnightRepo.root, "runs"), shiftId: "night-export-overnight" });
+  assert.equal(overnight.summary.durationClass, "overnight-length");
+  assert.equal(overnight.summary.interrupted, false);
+  assert.match(overnight.files["morning.md"], /does not prove uninterrupted execution/);
+});
+
+test("E4.3 shift-started event uses persisted startedAt even when the clock advances on every now() call", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  let tick = T0;
+  const advancingClock = {
+    now: () => new Date(tick++).toISOString(),
+    sleep: async (ms) => { tick += ms; },
+  };
+  const { services } = makeServices({ clock: advancingClock, survivors: [survivorA] });
+  const state = await createAndRunShift({
+    stateDir, root, shiftId: "night-start-timestamp",
+    durationMs: 10 * 60000, intervalMs: 10 * 60000, services,
+  });
+  assert.equal(state.startedAt, new Date(T0).toISOString());
+  const events = readShiftEvents(stateDir, "night-start-timestamp");
+  const startEvent = events.find((e) => e.action === "shift-started");
+  assert.ok(startEvent, "shift-started event recorded");
+  assert.equal(startEvent.ts, state.startedAt, "start event timestamp exactly matches persisted startedAt");
+  const exported = await generateShiftPublicExport({ stateDir, runsDir: join(root, "runs"), shiftId: "night-start-timestamp" });
+  assert.equal(exported.summary.status, "completed");
+  assert.equal(exported.summary.verification.verified, 1);
+});
+
+test("E4.2 invalid evidence rejects export and preserves the previous bundle; invalid IDs are refused", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock, survivors: [survivorA] });
+  const state = await createAndRunShift({
+    stateDir, root, shiftId: "night-export-preserve",
+    durationMs: 10 * 60000, intervalMs: 10 * 60000, services,
+  });
+  const runsDir = join(root, "runs");
+  await generateShiftPublicExport({ stateDir, runsDir, shiftId: "night-export-preserve" });
+  const bundleDir = join(runsDir, "night-export-preserve");
+  const bundleBefore = ["events.jsonl", "morning.md", "summary.json"].map((n) => readFileSync(join(bundleDir, n), "utf8"));
+  const queue = loadShiftQueue({ stateDir, shiftId: "night-export-preserve", sourceSha: state.sourceSha, runnerRevision: state.runnerRevision });
+  const witnessPath = join(stateDir, queue.items[0].childRunId, "witness-attempt-1.test.js");
+  const witnessBefore = readFileSync(witnessPath, "utf8");
+  writeFileSync(witnessPath, `${witnessBefore}// tampered after export\n`);
+  await assert.rejects(
+    generateShiftPublicExport({ stateDir, runsDir, shiftId: "night-export-preserve" }),
+    /did not independently verify|unverified/,
+  );
+  assert.deepEqual(["events.jsonl", "morning.md", "summary.json"].map((n) => readFileSync(join(bundleDir, n), "utf8")), bundleBefore);
+  writeFileSync(witnessPath, witnessBefore);
+  const eventsPath = shiftEventsPath(stateDir, "night-export-preserve");
+  const eventLines = readFileSync(eventsPath, "utf8").trim().split("\n");
+  eventLines[1] = "{\"seq\":2,\"action\":";
+  writeFileSync(eventsPath, `${eventLines.join("\n")}\n`);
+  await assert.rejects(
+    generateShiftPublicExport({ stateDir, runsDir, shiftId: "night-export-preserve" }),
+    /event history is invalid/,
+  );
+  assert.deepEqual(["events.jsonl", "morning.md", "summary.json"].map((n) => readFileSync(join(bundleDir, n), "utf8")), bundleBefore);
+  await assert.rejects(
+    generateShiftPublicExport({ stateDir, runsDir, shiftId: "../evil" }),
+    /Unsafe or invalid shift id/,
+  );
+});
+
+test("E4.3 public export rejects terminal-only, foreign, invalid-timestamp, and cycle-inconsistent logs without touching the bundle", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock, survivors: [survivorA] });
+  await createAndRunShift({
+    stateDir, root, shiftId: "night-export-integrity",
+    durationMs: 10 * 60000, intervalMs: 10 * 60000, services,
+  });
+  const runsDir = join(root, "runs");
+  const shiftId = "night-export-integrity";
+  await generateShiftPublicExport({ stateDir, runsDir, shiftId });
+  const bundleDir = join(runsDir, shiftId);
+  const bundleNames = ["events.jsonl", "morning.md", "summary.json"];
+  const bundleBefore = bundleNames.map((n) => readFileSync(join(bundleDir, n), "utf8"));
+  const assertBundleUnchanged = () => {
+    assert.deepEqual(bundleNames.map((n) => readFileSync(join(bundleDir, n), "utf8")), bundleBefore);
+  };
+  const eventsPath = shiftEventsPath(stateDir, shiftId);
+  const originalEvents = readFileSync(eventsPath, "utf8");
+  const originalParsed = originalEvents.trim().split("\n").map((l) => JSON.parse(l));
+  const writeEvents = (entries) => writeFileSync(eventsPath, `${entries.map((e) => JSON.stringify(e)).join("\n")}\n`);
+
+  const terminalOnly = { ...originalParsed.at(-1), seq: 1 };
+  writeEvents([terminalOnly]);
+  await assert.rejects(generateShiftPublicExport({ stateDir, runsDir, shiftId }), /no matching shift-started/);
+  assertBundleUnchanged();
+
+  const foreign = originalParsed.map((e, i) => (i === 1 ? { ...e, shiftId: "another-shift" } : e));
+  writeEvents(foreign);
+  await assert.rejects(generateShiftPublicExport({ stateDir, runsDir, shiftId }), /belongs to another shift/);
+  assertBundleUnchanged();
+
+  const invalidTs = originalParsed.map((e, i) => (i === 1 ? { ...e, ts: "bogus" } : e));
+  writeEvents(invalidTs);
+  await assert.rejects(generateShiftPublicExport({ stateDir, runsDir, shiftId }), /invalid timestamp/);
+  assertBundleUnchanged();
+
+  const missingCycle = originalParsed
+    .filter((e) => e.action !== "cycle-completed")
+    .map((e, i) => ({ ...e, seq: i + 1 }));
+  writeEvents(missingCycle);
+  await assert.rejects(generateShiftPublicExport({ stateDir, runsDir, shiftId }), /cycle activity does not reconcile/);
+  assertBundleUnchanged();
+
+  writeFileSync(eventsPath, originalEvents);
+});
+
+test("E4.3 public summary constructs finalHealth from allowlisted fields only", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock, survivors: [survivorA] });
+  const state = await createAndRunShift({
+    stateDir, root, shiftId: "night-export-finalhealth",
+    durationMs: 10 * 60000, intervalMs: 10 * 60000, services,
+  });
+  const statePath = shiftStatePath(stateDir, "night-export-finalhealth");
+  const persisted = JSON.parse(readFileSync(statePath, "utf8"));
+  persisted.finalHealth.operatorNotes = "operator note sentinel";
+  persisted.lastSonar.unexpectedField = "sonar-extra-sentinel";
+  writeFileSync(statePath, `${JSON.stringify(persisted, null, 2)}\n`);
+  const exported = await generateShiftPublicExport({ stateDir, runsDir: join(root, "runs"), shiftId: "night-export-finalhealth" });
+  assert.deepEqual(exported.summary.finalHealth, { result: "passed", at: state.finalHealth.at });
+  assert.equal(exported.summary.sonar.unexpectedField, undefined);
+  const joined = Object.values(exported.files).join("\n");
+  assert.ok(!joined.includes("operatorNotes"));
+  assert.ok(!joined.includes("operator note sentinel"));
+  assert.ok(!joined.includes("sonar-extra-sentinel"));
+});
+
+test("E4.3 public report distinguishes discovered, attempted, and agent-processed cases", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services, counters } = makeServices({ clock });
+  let modelCalls = 0;
+  installProvider(services, async (request) => { modelCalls += 1; return providerContent(request); });
+  const state = await createAndRunShift({
+    stateDir, root, shiftId: "night-export-counts",
+    durationMs: 20 * 60000, intervalMs: 10 * 60000, maxOmegaRequests: 2, services,
+  });
+  assert.equal(state.counters.proved, 1);
+  assert.equal(modelCalls, 2);
+  assert.equal(counters.worker, 1);
+  const exported = await generateShiftPublicExport({ stateDir, runsDir: join(root, "runs"), shiftId: "night-export-counts" });
+  assert.equal(exported.summary.verification.discovered, 2);
+  assert.equal(exported.summary.verification.attempted, 1);
+  assert.equal(exported.summary.verification.agentProcessed, 1);
+  assert.equal(exported.summary.verification.verified, 1);
+  assert.equal(exported.summary.verification.pending, 1);
+  assert.match(exported.files["morning.md"], /Processed 1 of 2 discovered case\(s\) \(1 claimed\/attempted\)/);
+  assert.ok(!exported.files["morning.md"].includes("2 child case(s) processed"));
+  assert.match(exported.files["morning.md"], /2 discovered mutation\(s\)/);
+});
+
+test("E4.3 immediately failed seven-hour shift is an early failure, not overnight-length", async (t) => {
+  const { root, stateDir } = fixtureRepo(t);
+  const clock = new FakeClock();
+  const { services } = makeServices({ clock, gate: "ERROR", survivors: [survivorA] });
+  const state = await createAndRunShift({
+    stateDir, root, shiftId: "night-export-early-fail",
+    durationMs: 7 * 3600000, intervalMs: 30 * 60000, services,
+  });
+  assert.equal(state.status, "failed");
+  assert.equal(Date.parse(state.completedAt) - Date.parse(state.startedAt), 0);
+  const exported = await generateShiftPublicExport({ stateDir, runsDir: join(root, "runs"), shiftId: "night-export-early-fail" });
+  assert.equal(exported.summary.plannedDurationClass, "overnight-length");
+  assert.equal(exported.summary.actualDurationClass, "short");
+  assert.equal(exported.summary.durationClass, "early-failure");
+  assert.equal(exported.summary.earlyFailure, true);
+  assert.equal(exported.summary.elapsedMs, 0);
+  assert.match(exported.files["morning.md"], /failed early after 0s/);
+  assert.match(exported.files["morning.md"], /planned class: overnight-length; actual elapsed class: short/);
 });
 
 test("E3 Omega request budget exhaustion transitions to monitoring-only without more paid calls", async (t) => {

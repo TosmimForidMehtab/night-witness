@@ -13,6 +13,8 @@ import { generateMorningReport } from "./report/morning.js";
 import { generatePublicExport } from "./report/export.js";
 import { assertSafeShiftId } from "./shift/queue.js";
 import { createAndRunShift, getShiftStatus, resumeShift } from "./shift/scheduler.js";
+import { generateShiftReport } from "./shift/report.js";
+import { generateShiftPublicExport } from "./shift/export.js";
 
 export const USAGE = `Night Witness commands:
   node src/cli.js once --id RUN_ID     prove one surviving gate mutation against main (live)
@@ -25,7 +27,9 @@ export const USAGE = `Night Witness commands:
   node src/cli.js export --id <runId>  export public-safe evidence to runs/<runId>/
   node src/cli.js shift --id <shiftId> --hours <n>|--minutes <n> [--interval-minutes <n>] [--max-omega-requests <n>] [--max-cost-usd <n>]  run a persistent overnight shift (E2/E3)
   node src/cli.js shift-resume --id <shiftId>  resume an interrupted shift from persisted state
-  node src/cli.js shift-status --id <shiftId>  print read-only shift status`;
+  node src/cli.js shift-status --id <shiftId>  print read-only shift status
+  node src/cli.js shift-report --id <shiftId>  generate consolidated shift morning report (.state/shifts/<shiftId>/morning.md)
+  node src/cli.js shift-export --id <shiftId>  export public-safe shift evidence bundle to runs/<shiftId>/`;
 
 export function truncate(text, max = 800) {
   const value = String(text ?? "");
@@ -270,7 +274,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       return 1;
     }
   }
-  if (command === "shift" || command === "shift-resume" || command === "shift-status") {
+  if (command === "shift" || command === "shift-resume" || command === "shift-status" || command === "shift-report" || command === "shift-export") {
     let parsed;
     try {
       parsed = parseShiftArgs(rest, command);
@@ -285,6 +289,21 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       if (command === "shift-status") {
         const { lines } = getShiftStatus({ stateDir, shiftId: parsed.id, now: deps.shiftServices?.now });
         for (const line of lines) log(line);
+        return 0;
+      }
+      if (command === "shift-report") {
+        const { data } = await (deps.generateShiftReport ?? generateShiftReport)({ stateDir, shiftId: parsed.id });
+        log(`shift report: .state/shifts/${parsed.id}/morning.md`);
+        log(`verified: ${data.summary.verified}`);
+        return 0;
+      }
+      if (command === "shift-export") {
+        const { summary, cleanupPending } = await (deps.generateShiftPublicExport ?? generateShiftPublicExport)({
+          stateDir, runsDir: join(rootDir, "runs"), shiftId: parsed.id,
+        });
+        log(`shift export: runs/${parsed.id}/ (morning.md, events.jsonl, summary.json)`);
+        log(`verified: ${summary.verification.verified}`);
+        if (cleanupPending) log("cleanup pending: previous bundle backup retained for next invocation");
         return 0;
       }
       if (command === "shift-resume") {

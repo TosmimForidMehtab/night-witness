@@ -956,7 +956,7 @@ export async function createAndRunShift({ stateDir, root, shiftId, durationMs, i
     const ctx = makeContext({ stateDir, root, state, services });
     try {
       persist(ctx);
-      emit(ctx, { action: "shift-started", result: "started" });
+      emit(ctx, { action: "shift-started", result: "started" }, state.startedAt);
       return await runLoop(ctx);
     } finally {
       cleanupScratch(ctx);

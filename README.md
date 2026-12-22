@@ -267,6 +267,10 @@ node src/cli.js shift --id night-01 --hours 7 --max-omega-requests 12 --max-cost
 node src/cli.js shift-resume --id night-01
 # Read-only status (never starts work or takes the scheduler lock)
 node src/cli.js shift-status --id night-01
+# Consolidated offline morning report for persisted shift/child evidence
+node src/cli.js shift-report --id night-01
+# Public submission bundle (sanitized, staged/atomic) for a terminal shift
+node src/cli.js shift-export --id night-01
 ```
 
 Equivalent npm scripts: `npm run shift -- --id night-01 --hours 7`,
@@ -321,13 +325,30 @@ integration (reported actuals are always checked between requests);
 Omega and Tirion may bill separately, so the monetary cap covers
 reported Omega provider usage, not Tirion's separate billing. A
 previously initialized queue that disappears is a recovery-required
-failure, never silently recreated.
+failure, never silently recreated. `shift-report` writes a
+deterministic consolidated `.state/shifts/<shiftId>/morning.md` from
+persisted shift, queue, event, and child evidence only: it
+independently re-verifies every claimed `PROVED` child with the
+single-case report verifier before counting it, distinguishes
+verified/held/pending/unresolved work, shows resource/provider usage
+with unavailable values left honest, validates the event history, and
+includes a chronological timeline. Generation is atomic and
+repeatable for unchanged evidence and never modifies existing
+evidence. Elapsed wall-clock time in the report does not by itself
+prove uninterrupted execution. `shift-export` publishes a sanitized
+public bundle to `runs/<shiftId>/` (`morning.md` for judges,
+`events.jsonl` merged sanitized shift/child milestones, and
+`summary.json` schemaVersion 1) only for terminal shifts with valid
+essential evidence; degraded/failed terminal shifts export honestly
+with explicit limitations. Publication is staged and atomic, repeated
+export is deterministic, and a failed export preserves any previous
+bundle. Private patches, checkpoints, raw prompts/responses,
+credentials, and absolute local paths are never exported.
 
 Limitations: one active child/cycle at a time; queue contents are
 snapshotted at initialization from the pinned source; monetary
 budgeting is only as reliable as the provider usage/pricing the
-running integration actually receives; and the consolidated public
-shift report/export remains a later milestone (E4). The offline tests use
+running integration actually receives. The offline tests use
 injected fake clocks and scripted providers in temporary
 directories — they never produce submission evidence and never
 represent an actual unattended run.
@@ -417,6 +438,8 @@ src/shift/queue.js     durable deterministic overnight work queue (E1; schedulin
 src/shift/state.js     persistent shift state + append-only event log (E2)
 src/shift/scheduler.js overnight scheduler loop, monitoring, and recovery (E2)
 src/shift/provider.js  durable Omega request budgets, failure classification, bounded retries (E3)
+src/shift/report.js    consolidated overnight shift morning report (E4.1)
+src/shift/export.js    sanitized public overnight shift evidence export (E4.2)
 stryker.conf.json      mutation config (src/gate.js only, command runner)
 sonar-project.properties  SonarQube Cloud sources/tests/LCOV/exclusions
 .github/workflows/ci.yml  test + coverage + Sonar scan (token scoped to scan step)
