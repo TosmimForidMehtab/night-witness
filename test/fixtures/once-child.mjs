@@ -14,7 +14,7 @@ import { EchoModelProvider, ProviderRegistry } from "@future-agi/omega-core";
 import { runOnce } from "../../src/once.js";
 import { parseMutationReport } from "../../src/mutation/parse.js";
 
-const [mode, root, runId, progressPath] = process.argv.slice(2);
+const [mode, root, runId, progressPath, sourceSha, runnerRevision, fingerprint] = process.argv.slice(2);
 if (mode === undefined) process.exit(0);
 
 const SOURCE = 'export function evaluateGate() { return { allowed: true, reason: "ok" }; }\n';
@@ -52,6 +52,11 @@ const provider = new EchoModelProvider();
 provider.generate = async (request) => {
   const agentId = request?.agent?.id;
   mark(`provider:${agentId}`);
+  if (mode === "interrupt-before-scout-targeted" && agentId === "scout") {
+    // Abrupt crash during the first Scout call: only the genuine input
+    // checkpoint has been persisted, before any Scout output exists.
+    process.kill(process.pid, "SIGKILL");
+  }
   const item = (scriptByAgent[agentId] ?? []).shift();
   if (!item) throw new Error(`unexpected provider call for agent ${JSON.stringify(agentId)}`);
   return { content: item.text };
@@ -93,7 +98,14 @@ const services = {
   },
 };
 
-if (mode !== "interrupt") {
+if (mode === "interrupt") {
+  await runOnce(runId, root, services);
+} else if (mode === "interrupt-targeted") {
+  // E1.1: same crash point, but the child runs under a targetWork
+  // contract (pins + fingerprint passed by the parent test).
+  await runOnce(runId, root, { ...services, targetWork: { fingerprint, sourceSha, runnerRevision } });
+} else if (mode === "interrupt-before-scout-targeted") {
+  await runOnce(runId, root, { ...services, targetWork: { fingerprint, sourceSha, runnerRevision } });
+} else {
   throw new Error(`unknown mode ${JSON.stringify(mode)}`);
 }
-await runOnce(runId, root, services);

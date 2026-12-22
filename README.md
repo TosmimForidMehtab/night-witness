@@ -194,9 +194,164 @@ view each new file's contents (for example
 paths or secrets slipped through, and only then stage
 `runs/<runId>/`. `.state/` stays gitignored; `runs/` is the
 intentionally publishable record. Limitations: single-run exports only
-(no aggregation or overnight scheduling yet), scores/metrics are only
+(no overnight scheduling yet; see the work queue below), scores/metrics are only
 as good as the persisted evidence, and runs predating durable receipts
 are capped at `INCOMPLETE` while still showing their recorded decision.
+
+### Overnight work queue (Milestone E1)
+
+`src/shift/queue.js` provides deterministic, duplicate-free work
+selection for the overnight scheduler (`src/shift/scheduler.js`,
+Milestone E2). A shift pins one
+source commit and runner revision; eligible survivors (`src/gate.js`
+only, status `Survived`) enter `.state/shifts/<shiftId>/queue.json`
+in the existing ranking order, deduplicated, each identified by
+`<sourceSha>:<full mutation fingerprint>` (never numeric Stryker
+ids). Queue state is private and gitignored, written atomically under
+a per-shift lock. `claimNextWork` persists the claim and a stable
+deterministic child run ID *before* the caller starts anything; a
+restart surfaces the interrupted item as `recovery-required`,
+classified from validated persisted evidence (`no-child` → start the
+same child; `resumable` → `resumeOnce` reuses receipts/checkpoints;
+`finished` → read the child's decision; `incomplete`/`corrupt` →
+scheduler/human policy, never an automatic reset or fresh worker). `completeWork`
+finalizes items as `proved`/`held`; they never re-enter, and an
+exhausted queue returns an explicit `no-work` result. Corrupt state,
+incompatible schema versions, and source/runner mismatches are always
+refused explicitly. The single-case runner accepts an optional
+`targetWork` contract `{ fingerprint, sourceSha, runnerRevision }`
+to process exactly one requested mutation at the pinned revisions
+(fail-closed on pin drift or missing/duplicate/unsupported matches
+across the whole fresh report, never silently falling back);
+untargeted `once` behavior is unchanged.
+
+Limitations: the queue holds one in-progress item at a time by design;
+items are snapshotted at queue creation from the pinned source (new
+survivors found later need a new shift).
+
+### Overnight scheduler (Milestones E2–E3)
+
+`src/shift/scheduler.js` runs a real, persistent, unattended shift:
+initialization verifies a clean tree, pins local `main`/runner `HEAD`,
+verifies GitHub/SonarQube for that revision, prepares an isolated
+snapshot, runs the baseline suite and a genuine Stryker scan, and
+initializes the E1 queue from the result. Cycles then run on the
+original wall-clock timeline (first cycle immediately, subsequent
+cycles at `start + k*interval`; overruns skip missed slots instead of
+bursting catch-up jobs, and an active child always finishes safely).
+Each cycle refreshes Sonar evidence, re-verifies the pins, claims the
+next distinct survivor, persists the claim, and invokes the existing
+`runOnce` with a `targetWork` pin contract; the child's actual
+terminal decision finalizes the item as `proved`/`held` — but only
+after the scheduler independently re-verifies the child's exit code,
+run identity, pins, fingerprint, and the morning-report verifier's
+own `PROVED` ruling (completed receipt, patch, replay, clean runs,
+killed mutation); mismatched or failed evidence is always `held`.
+After the queue is exhausted (or execution limits are reached) cycles perform
+genuine monitoring instead: source/Sonar refresh with change
+detection and combined re-verification of previously proved witness
+tests in fresh snapshots. Nothing is ever applied, committed, or
+pushed automatically.
+
+Run it directly with Node (PowerShell `npm` argument forwarding is
+unreliable):
+
+```powershell
+# Rehearsal (30 minutes, cycle every 10 minutes)
+node src/cli.js shift --id rehearsal-01 --minutes 30 --interval-minutes 10
+# Overnight shift (7 hours, cycle every 30 minutes)
+node src/cli.js shift --id night-01 --hours 7 --interval-minutes 30
+# Optional E3 budgets (defaults: 12 Omega requests; no monetary cap)
+node src/cli.js shift --id night-01 --hours 7 --max-omega-requests 12 --max-cost-usd 5
+# Resume an interrupted shift (original timeline preserved)
+node src/cli.js shift-resume --id night-01
+# Read-only status (never starts work or takes the scheduler lock)
+node src/cli.js shift-status --id night-01
+# Consolidated offline morning report for persisted shift/child evidence
+node src/cli.js shift-report --id night-01
+# Public submission bundle (sanitized, staged/atomic) for a terminal shift
+node src/cli.js shift-export --id night-01
+```
+
+Equivalent npm scripts: `npm run shift -- --id night-01 --hours 7`,
+`npm run shift:resume`, `npm run shift:status`.
+
+Persistence lives under `.state/shifts/<shiftId>/` (`shift.json`
+validated/atomic state, `queue.json` E1 queue, append-only
+`events.jsonl` history with sequence numbers and real UTC timestamps).
+A dedicated scheduler ownership lock (`shift-<shiftId>-scheduler`)
+prevents two drivers for one shift, distinct from the queue and child
+run locks. Recovery: `shift-resume` reconciles the interrupted child
+first — `no-child` starts the same stable child, `resumable`/
+`finished` go through `resumeOnce` (receipt reuse, no duplicate
+Tirion work), `incomplete`/`corrupt` are held explicitly and never
+blindly relaunched, and unresolved claimed work is reconciled at the
+deadline before any terminal status is recorded. Resuming never
+restarts the countdown; downtime and interruptions are recorded
+honestly and do not count toward any uninterrupted-execution
+requirement. Terminal statuses distinguish `completed`,
+`completed-degraded` (some cycles failed or the final health check
+failed), and `failed` (including a shift with zero successful
+cycles). Execution limits (persisted across restarts): at most 3
+proved witnesses, 6 actual Tirion authoring attempts, and by default
+12 Omega model requests per shift (`--max-omega-requests` at creation).
+Tirion attempts retain their 180-second invocation timeout. Both
+budgets are reserved durably immediately before every actual
+invocation — including provider retries and SDK physical attempts —
+so restarts cannot reset them; Tirion receipt reuse consumes no
+attempt and finished-checkpoint reuse consumes no model request.
+
+Provider failures are classified into structured reason codes
+(rate limiting, timeouts, temporary network/server errors,
+authentication, quota, and local budget exhaustion). Transient
+failures retry at most twice per operation with exponential backoff,
+only while request budget and the shift deadline remain; auth, quota,
+unknown, and local-budget failures are never retried. Raw provider
+errors are never persisted in shift state or events. When paid work
+is unavailable — budget exhaustion or an unretried/exhausted provider
+failure — the shift persistently enters **monitoring-only mode**: no
+further model or worker calls are made, unresolved queue work is
+preserved honestly, and cycles continue Sonar/source checks plus
+combined re-verification of previously proved witnesses. A shift
+that reaches its planned end in monitoring-only mode completes as
+`completed-degraded` (or `failed` with zero successful cycles).
+`shift-status` shows Omega/Tirion consumption and remaining budget,
+retry count, execution mode, provider status/reason, and reported
+usage. Costs and token counts are shown only when the provider
+actually reports them; otherwise they remain `Unavailable` and are
+never fabricated. `--max-cost-usd` is enforced before a request only
+when a reliable per-request cost estimate is available to the running
+integration (reported actuals are always checked between requests);
+Omega and Tirion may bill separately, so the monetary cap covers
+reported Omega provider usage, not Tirion's separate billing. A
+previously initialized queue that disappears is a recovery-required
+failure, never silently recreated. `shift-report` writes a
+deterministic consolidated `.state/shifts/<shiftId>/morning.md` from
+persisted shift, queue, event, and child evidence only: it
+independently re-verifies every claimed `PROVED` child with the
+single-case report verifier before counting it, distinguishes
+verified/held/pending/unresolved work, shows resource/provider usage
+with unavailable values left honest, validates the event history, and
+includes a chronological timeline. Generation is atomic and
+repeatable for unchanged evidence and never modifies existing
+evidence. Elapsed wall-clock time in the report does not by itself
+prove uninterrupted execution. `shift-export` publishes a sanitized
+public bundle to `runs/<shiftId>/` (`morning.md` for judges,
+`events.jsonl` merged sanitized shift/child milestones, and
+`summary.json` schemaVersion 1) only for terminal shifts with valid
+essential evidence; degraded/failed terminal shifts export honestly
+with explicit limitations. Publication is staged and atomic, repeated
+export is deterministic, and a failed export preserves any previous
+bundle. Private patches, checkpoints, raw prompts/responses,
+credentials, and absolute local paths are never exported.
+
+Limitations: one active child/cycle at a time; queue contents are
+snapshotted at initialization from the pinned source; monetary
+budgeting is only as reliable as the provider usage/pricing the
+running integration actually receives. The offline tests use
+injected fake clocks and scripted providers in temporary
+directories — they never produce submission evidence and never
+represent an actual unattended run.
 
 ## Setup
 
@@ -279,6 +434,12 @@ src/omega/receipts.js  durable Tirion authoring receipts under .state/<runId>/ (
 src/tirion/worker.js   headless Tirion via CommandSubagentRunner (recipe 52)
 src/mutation/parse.js  Stryker JSON parser (survivors separated from holds)
 src/mutation/rank.js   deterministic survivor ranking by mutator severity
+src/shift/queue.js     durable deterministic overnight work queue (E1; scheduling is a future milestone)
+src/shift/state.js     persistent shift state + append-only event log (E2)
+src/shift/scheduler.js overnight scheduler loop, monitoring, and recovery (E2)
+src/shift/provider.js  durable Omega request budgets, failure classification, bounded retries (E3)
+src/shift/report.js    consolidated overnight shift morning report (E4.1)
+src/shift/export.js    sanitized public overnight shift evidence export (E4.2)
 stryker.conf.json      mutation config (src/gate.js only, command runner)
 sonar-project.properties  SonarQube Cloud sources/tests/LCOV/exclusions
 .github/workflows/ci.yml  test + coverage + Sonar scan (token scoped to scan step)

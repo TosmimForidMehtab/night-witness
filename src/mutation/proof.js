@@ -52,7 +52,10 @@ export function prepareSnapshot(root, dir, sha) {
 }
 
 export function cleanSuite(dir) {
-  const output = checked(dir, process.execPath, ["--test", "--test-reporter=tap"], "Clean suite").toString();
+  // The complete offline suite can exceed the default 180s scratch-command
+  // timeout on slow machines; allow 10 minutes for cleanSuite only. Other
+  // scratch commands (and Tirion's worker timeout) remain unchanged.
+  const output = checked(dir, process.execPath, ["--test", "--test-reporter=tap"], "Clean suite", { timeout: 600000 }).toString();
   const passed = Number(output.match(/^# pass (\d+)/m)?.[1]);
   if (!passed) throw new Error("No passing tests in the clean suite.");
   return passed;
@@ -72,6 +75,39 @@ export function scanSnapshot(dir, destination) {
   }
   writeFileSync(destination, raw);
   return parsed;
+}
+
+/**
+ * Whether a parsed mutation record is supported by the replay
+ * implementation (applyMutation below) and therefore eligible for
+ * targeted execution and shift queues: an allowlisted surviving gate
+ * mutation on a single line, with a non-empty original that differs
+ * from the replacement, a valid single-line range, and a fingerprint.
+ * The range-vs-source check itself happens in applyMutation at replay.
+ */
+export function isSupportedGateMutation(s, source) {
+  if (!s || typeof s !== "object") return false;
+  if (s.file !== "src/gate.js" || s.status !== "Survived") return false;
+  if (typeof s.fingerprint !== "string" || s.fingerprint === "") return false;
+  if (typeof s.original !== "string" || s.original === "") return false;
+  if (typeof s.replacement !== "string" || s.original === s.replacement) return false;
+  const { startPos, endPos } = s;
+  if (!startPos || !endPos) return false;
+  if (!Number.isInteger(startPos.line) || !Number.isInteger(startPos.column) ||
+      !Number.isInteger(endPos.line) || !Number.isInteger(endPos.column)) return false;
+  if (startPos.line < 1 || startPos.column < 1 || endPos.line !== startPos.line || endPos.column <= startPos.column) return false;
+  if (s.line !== undefined && s.line !== startPos.line) return false;
+  if (s.column !== undefined && s.column !== startPos.column) return false;
+  // Stryker positions are 1-based start / exclusive end on one line, so
+  // a supported range spans exactly the original text — an end column
+  // beyond the original (e.g. 999 on a short line) is out of bounds.
+  if (endPos.column - startPos.column !== s.original.length) return false;
+  if (typeof source === "string") {
+    const line = source.split("\n")[startPos.line - 1];
+    if (line === undefined) return false;
+    if (line.slice(startPos.column - 1, endPos.column - 1) !== s.original) return false;
+  }
+  return true;
 }
 
 export function applyMutation(source, survivor) {
