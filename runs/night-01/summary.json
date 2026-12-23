@@ -1,0 +1,114 @@
+{
+  "schemaVersion": 1,
+  "shiftId": "night-01",
+  "sourceSha": "cf40e0322e51226b8ef9bee084b73774dc1a3a47",
+  "runnerRevision": "cf40e0322e51226b8ef9bee084b73774dc1a3a47",
+  "status": "completed",
+  "durationClass": "overnight-length",
+  "plannedDurationClass": "overnight-length",
+  "actualDurationClass": "overnight-length",
+  "earlyFailure": false,
+  "interrupted": false,
+  "startedAt": "2026-12-23T05:29:02.959Z",
+  "completedAt": "2026-12-23T12:29:04.848Z",
+  "elapsedMs": 25201889,
+  "plannedDurationMs": 25200000,
+  "intervalMs": 1800000,
+  "finalHealth": {
+    "result": "passed",
+    "at": "2026-12-23T12:29:04.848Z"
+  },
+  "cycles": {
+    "successful": 13,
+    "failed": 1,
+    "completed": 14,
+    "current": 14
+  },
+  "verification": {
+    "total": 2,
+    "discovered": 2,
+    "attempted": 2,
+    "agentProcessed": 2,
+    "verified": 2,
+    "queueProvedClaims": 2,
+    "unverifiedClaims": 0,
+    "held": 0,
+    "pending": 0,
+    "inProgress": 0
+  },
+  "cases": [
+    {
+      "mutationId": "src/gate.js:17:23:BooleanLiteral",
+      "file": "src/gate.js",
+      "line": 17,
+      "column": 23,
+      "mutator": "BooleanLiteral",
+      "beforeStatus": "Survived",
+      "afterStatus": "Killed",
+      "queueStatus": "proved",
+      "verified": true,
+      "childRunId": "night-01-w5bee4af45b4401582233",
+      "outcomeReasonCode": "mutation_killed"
+    },
+    {
+      "mutationId": "src/gate.js:14:50:MethodExpression",
+      "file": "src/gate.js",
+      "line": 14,
+      "column": 50,
+      "mutator": "MethodExpression",
+      "beforeStatus": "Survived",
+      "afterStatus": "Killed",
+      "queueStatus": "proved",
+      "verified": true,
+      "childRunId": "night-01-wed5daafd7185ce27e579",
+      "outcomeReasonCode": "mutation_killed"
+    }
+  ],
+  "sonar": {
+    "gate": "OK",
+    "coverage": 100,
+    "complexity": 7,
+    "uncoveredConditions": 0,
+    "findingsHash": "7b178a5f81a9e100",
+    "findingsCount": 2,
+    "at": "2026-12-23T11:59:04.331Z"
+  },
+  "resources": {
+    "omegaRequests": 4,
+    "maxOmegaRequests": 12,
+    "tirionAttempts": 2,
+    "maxTirionAttempts": 6,
+    "maxProved": 3,
+    "providerRetries": 0,
+    "maxCostUsd": null,
+    "executionMode": "paid",
+    "providerStatus": "available",
+    "providerReasonCode": null,
+    "usage": {
+      "reportedRequests": 0,
+      "promptTokens": null,
+      "completionTokens": null,
+      "reasoningTokens": null,
+      "totalTokens": null,
+      "costUsd": null
+    }
+  },
+  "reliability": {
+    "interruptions": 0,
+    "recoveries": 0,
+    "downtimeMs": 0,
+    "consecutiveFailures": 0,
+    "lastErrorCode": "other",
+    "lastSuccessfulActivityAt": "2026-12-23T12:02:50.976Z"
+  },
+  "events": {
+    "exported": 157,
+    "shiftExported": 125,
+    "childExported": 32,
+    "shiftExcluded": 0,
+    "childExcluded": 0,
+    "childMalformed": 0,
+    "childTotalLines": 32
+  },
+  "limitations": []
+}
